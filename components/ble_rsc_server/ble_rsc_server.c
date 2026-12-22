@@ -1,3 +1,4 @@
+#include "esp_app_desc.h"
 #include "ble_rsc_server.h"
 #include "esp_log.h"
 #include "host/ble_hs.h"
@@ -138,7 +139,6 @@ static int rsc_chr_access(uint16_t conn_handle, uint16_t attr_handle,
 // Device Information Service
 static const char *DIS_MANUFACTURER = "TreadLink";
 static const char *DIS_MODEL = "TL-1";
-static const char *DIS_FW_REV = "1.0.0";
 
 static int dis_chr_access(uint16_t conn_handle, uint16_t attr_handle,
                           struct ble_gatt_access_ctxt *ctxt, void *arg)
@@ -149,7 +149,7 @@ static int dis_chr_access(uint16_t conn_handle, uint16_t attr_handle,
     switch (uuid16) {
     case 0x2A29: val = DIS_MANUFACTURER; break;
     case 0x2A24: val = DIS_MODEL; break;
-    case 0x2A26: val = DIS_FW_REV; break;
+    case 0x2A26: val = esp_app_get_description()->version; break;
     }
 
     if (val && ctxt->op == BLE_GATT_ACCESS_OP_READ_CHR) {
