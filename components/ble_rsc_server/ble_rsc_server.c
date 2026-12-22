@@ -7,6 +7,10 @@
 #include "host/ble_sm.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
+#include "nimble/nimble_npl.h"
+#include "nimble/nimble_port.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdarg.h>
@@ -20,6 +24,30 @@ static bool s_connected;
 static bool s_notifications_enabled;
 static uint16_t s_rsc_measurement_handle;
 static bool s_first_notify_logged;
+
+// Last measurement from the bridge, to send zeros when the data stops
+#define STALE_CHECK_MS   1000
+#define STALE_DATA_MS    5000
+static rsc_data_t s_last_data;
+static TickType_t s_last_data_tick;
+static bool s_have_data;
+static portMUX_TYPE s_data_lock = portMUX_INITIALIZER_UNLOCKED;
+static struct ble_npl_callout s_stale_callout;
+
+// SC Control Point (0x2A55)
+#define SC_CP_SET_CUMULATIVE_VALUE  0x01
+#define SC_CP_RESPONSE_CODE         0x10
+#define SC_CP_SUCCESS               0x01
+#define SC_CP_NOT_SUPPORTED         0x02
+#define SC_CP_INVALID_PARAMETER     0x03
+#define ATT_ERR_CCCD_IMPROPER       0xFD
+#define ATT_ERR_PROCEDURE_BUSY      0xFE
+static uint16_t s_sc_cp_handle;
+static bool s_sc_cp_indications_enabled;
+static bool s_sc_cp_busy;                   // waiting for the indication to be confirmed
+static uint8_t s_sc_cp_response[3];
+static struct ble_npl_event s_sc_cp_event;  // sends the response after the write reply
+static uint32_t s_distance_offset_dm;       // moved by Set Cumulative Value
 
 static void rsc_log(char level, const char *fmt, ...)
 {
@@ -38,12 +66,61 @@ static const uint16_t RSC_FEATURE_FLAGS = 0x0006;
 // Sensor location: Top of shoe
 static const uint8_t SENSOR_LOCATION = 0x01;
 
+// Set Cumulative Value and friends. The result goes out as an indication.
+static int sc_cp_write(struct os_mbuf *om)
+{
+    uint8_t req[5] = {0};
+    uint16_t len = OS_MBUF_PKTLEN(om);
+    if (len < 1) return BLE_ATT_ERR_INVALID_ATTR_VALUE_LEN;
+    if (!s_sc_cp_indications_enabled) return ATT_ERR_CCCD_IMPROPER;
+    if (s_sc_cp_busy) return ATT_ERR_PROCEDURE_BUSY;
+    // Longer requests still get a proper response, so copy only what fits
+    if (os_mbuf_copydata(om, 0, len < sizeof(req) ? len : sizeof(req), req) != 0) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+
+    uint8_t result = SC_CP_NOT_SUPPORTED;
+    if (req[0] == SC_CP_SET_CUMULATIVE_VALUE) {
+        if (len != 5) {
+            result = SC_CP_INVALID_PARAMETER;
+        } else {
+            // New total distance in decimeters; later values count on from it
+            uint32_t value = (uint32_t)req[1] | ((uint32_t)req[2] << 8) |
+                             ((uint32_t)req[3] << 16) | ((uint32_t)req[4] << 24);
+            portENTER_CRITICAL(&s_data_lock);
+            s_distance_offset_dm = value - s_last_data.total_distance_dm;
+            portEXIT_CRITICAL(&s_data_lock);
+            result = SC_CP_SUCCESS;
+        }
+    }
+
+    s_sc_cp_response[0] = SC_CP_RESPONSE_CODE;
+    s_sc_cp_response[1] = req[0];
+    s_sc_cp_response[2] = result;
+    s_sc_cp_busy = true;
+    ble_npl_eventq_put(nimble_port_get_dflt_eventq(), &s_sc_cp_event);
+    return 0;
+}
+
+static void sc_cp_indicate(struct ble_npl_event *ev)
+{
+    struct os_mbuf *om = s_connected ?
+        ble_hs_mbuf_from_flat(s_sc_cp_response, sizeof(s_sc_cp_response)) : NULL;
+    // indicate_custom consumes the mbuf whether or not it succeeds
+    if (om == NULL || ble_gatts_indicate_custom(s_conn_handle, s_sc_cp_handle, om) != 0) {
+        s_sc_cp_busy = false;
+    }
+}
+
 // GATT access callback for RSC characteristics
 static int rsc_chr_access(uint16_t conn_handle, uint16_t attr_handle,
                           struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
     uint16_t uuid16 = ble_uuid_u16(ctxt->chr->uuid);
 
+    if (uuid16 == 0x2A55 && ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR) {
+        return sc_cp_write(ctxt->om);
+    }
     if (ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) return 0;
 
     switch (uuid16) {
@@ -127,6 +204,14 @@ static const struct ble_gatt_svc_def rsc_svcs[] = {
                 .access_cb = rsc_chr_access,
                 .flags = BLE_GATT_CHR_F_READ,
             },
+            {
+                // Mandatory with Total Distance support. Kept last so the
+                // other handles do not move for watches that cached them.
+                .uuid = BLE_UUID16_DECLARE(0x2A55), // SC Control Point
+                .access_cb = rsc_chr_access,
+                .val_handle = &s_sc_cp_handle,
+                .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_INDICATE,
+            },
             {0},
         },
     },
@@ -142,6 +227,8 @@ static int rsc_gap_event(struct ble_gap_event *event, void *arg)
             s_conn_handle = event->connect.conn_handle;
             s_connected = true;
             s_notifications_enabled = false;
+            s_sc_cp_indications_enabled = false;
+            s_sc_cp_busy = false;
             rsc_log('I', "Garmin connected");
             if (s_conn_cb) s_conn_cb(true);
         } else {
@@ -163,6 +250,8 @@ static int rsc_gap_event(struct ble_gap_event *event, void *arg)
         rsc_log('W', "Garmin disconnected (0x%02X: %s)", reason, reason_str);
         s_connected = false;
         s_notifications_enabled = false;
+        s_sc_cp_indications_enabled = false;
+        s_sc_cp_busy = false;
         s_first_notify_logged = false;
         if (s_conn_cb) s_conn_cb(false);
         rsc_server_start_advertising();
@@ -174,6 +263,16 @@ static int rsc_gap_event(struct ble_gap_event *event, void *arg)
             s_notifications_enabled = event->subscribe.cur_notify;
             rsc_log('I', "Garmin %s RSC notifications",
                     event->subscribe.cur_notify ? "enabled" : "disabled");
+        } else if (event->subscribe.attr_handle == s_sc_cp_handle) {
+            s_sc_cp_indications_enabled = event->subscribe.cur_indicate;
+        }
+        break;
+
+    case BLE_GAP_EVENT_NOTIFY_TX:
+        // Status 0 means sent; anything else ends the procedure (confirmed or failed)
+        if (event->notify_tx.indication && event->notify_tx.status != 0 &&
+            event->notify_tx.attr_handle == s_sc_cp_handle) {
+            s_sc_cp_busy = false;
         }
         break;
 
@@ -212,6 +311,29 @@ static int rsc_gap_event(struct ble_gap_event *event, void *arg)
     return 0;
 }
 
+static esp_err_t send_measurement(const rsc_data_t *data);
+
+// Runs on the NimBLE host task. A dropped or silent treadmill must not leave
+// the watch showing the last pace: send zeros, keeping the total distance.
+static void stale_data_cb(struct ble_npl_event *ev)
+{
+    portENTER_CRITICAL(&s_data_lock);
+    rsc_data_t data = s_last_data;
+    bool stale = s_have_data &&
+                 xTaskGetTickCount() - s_last_data_tick >= pdMS_TO_TICKS(STALE_DATA_MS);
+    portEXIT_CRITICAL(&s_data_lock);
+
+    if (stale) {
+        data.speed_256ths_mps = 0;
+        data.cadence_spm = 0;
+        data.stride_length_cm = 0;
+        data.is_running = false;
+        send_measurement(&data);
+    }
+
+    ble_npl_callout_reset(&s_stale_callout, ble_npl_time_ms_to_ticks32(STALE_CHECK_MS));
+}
+
 esp_err_t rsc_server_init(rsc_conn_cb_t conn_cb, rsc_log_cb_t log_cb)
 {
     s_conn_cb = conn_cb;
@@ -230,6 +352,10 @@ esp_err_t rsc_server_init(rsc_conn_cb_t conn_cb, rsc_log_cb_t log_cb)
         ESP_LOGE(TAG, "GATT add_svcs failed: %d", rc);
         return ESP_FAIL;
     }
+
+    ble_npl_event_init(&s_sc_cp_event, sc_cp_indicate, NULL);
+    ble_npl_callout_init(&s_stale_callout, nimble_port_get_dflt_eventq(), stale_data_cb, NULL);
+    ble_npl_callout_reset(&s_stale_callout, ble_npl_time_ms_to_ticks32(STALE_CHECK_MS));
 
     ESP_LOGI(TAG, "RSC server initialized");
     return ESP_OK;
@@ -281,6 +407,17 @@ esp_err_t rsc_server_start_advertising(void)
 
 esp_err_t rsc_server_notify(const rsc_data_t *data)
 {
+    portENTER_CRITICAL(&s_data_lock);
+    s_last_data = *data;
+    s_last_data_tick = xTaskGetTickCount();
+    s_have_data = true;
+    portEXIT_CRITICAL(&s_data_lock);
+
+    return send_measurement(data);
+}
+
+static esp_err_t send_measurement(const rsc_data_t *data)
+{
     if (!s_connected || !s_notifications_enabled) {
         ESP_LOGD(TAG, "Notify skip: conn=%d notif=%d", s_connected, s_notifications_enabled);
         return ESP_OK;
@@ -298,10 +435,11 @@ esp_err_t rsc_server_notify(const rsc_data_t *data)
 
     buf[offset++] = data->cadence_spm;
 
-    buf[offset++] = data->total_distance_dm & 0xFF;
-    buf[offset++] = (data->total_distance_dm >> 8) & 0xFF;
-    buf[offset++] = (data->total_distance_dm >> 16) & 0xFF;
-    buf[offset++] = (data->total_distance_dm >> 24) & 0xFF;
+    uint32_t distance_dm = data->total_distance_dm + s_distance_offset_dm;
+    buf[offset++] = distance_dm & 0xFF;
+    buf[offset++] = (distance_dm >> 8) & 0xFF;
+    buf[offset++] = (distance_dm >> 16) & 0xFF;
+    buf[offset++] = (distance_dm >> 24) & 0xFF;
 
     struct os_mbuf *om = ble_hs_mbuf_from_flat(buf, offset);
     if (om == NULL) {

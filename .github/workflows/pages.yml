@@ -1,0 +1,56 @@
+# Publishes the web flasher to GitHub Pages. Browsers cannot fetch GitHub release
+# downloads cross-origin, so the latest release's binaries are served next to the
+# page. Needs Settings > Pages > Source set to "GitHub Actions".
+name: Pages
+
+on:
+  # Runs on the default branch once a release has been published
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Assemble site from the latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p site
+          cp docs/index.html site/
+          gh release download --repo "$GITHUB_REPOSITORY" --dir site \
+            --pattern manifest.json --pattern 'treadlink-*.bin'
+          jq -r '.builds[].parts[].path' site/manifest.json | while read -r part; do
+            test -f "site/$part" || { echo "The latest release has no $part"; exit 1; }
+          done
+
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: site
+
+  deploy:
+    needs: package
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

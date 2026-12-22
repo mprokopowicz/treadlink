@@ -6,9 +6,11 @@
 #include "host/ble_store.h"
 #include "services/gap/ble_svc_gap.h"
 #include "services/gatt/ble_svc_gatt.h"
-#include "store/config/ble_store_config.h"
 
 static const char *TAG = "ble_common";
+
+// Not declared in NimBLE's public header
+void ble_store_config_init(void);
 
 static void ble_on_sync(void)
 {
@@ -59,10 +61,10 @@ esp_err_t ble_common_init(void)
     ble_hs_cfg.sm_our_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
 
-    // NVS-backed bond store
-    ble_hs_cfg.store_read_cb = ble_store_config_read;
-    ble_hs_cfg.store_write_cb = ble_store_config_write;
-    ble_hs_cfg.store_delete_cb = ble_store_config_delete;
+    // NVS-backed bond store (needs CONFIG_BT_NIMBLE_NVS_PERSIST). Loads saved
+    // bonds, and drops the oldest one when the store is full.
+    ble_store_config_init();
+    ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
 
     ble_svc_gap_init();
     ble_svc_gatt_init();

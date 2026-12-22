@@ -2,32 +2,70 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: ["**"]
   pull_request:
-    branches: [main]
+  workflow_dispatch:
+  # Used by release.yml, so that releases ship what CI tests
+  workflow_call:
+
+permissions:
+  contents: read
 
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  checks:
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.11"
+          python-version: "3.12"
+
+      - name: Check that index_html.h is up to date
+        run: python3 tools/gen_index_html.py --check
+
+      - name: Run host tests
+        run: bash host_test/run.sh
+
+  build:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - env: seeed_xiao_esp32s3
+            chip: esp32s3
+          - env: esp32c3
+            chip: esp32c3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
 
       - name: Install PlatformIO
-        run: pip install platformio
+        run: pip install platformio==6.2.0
 
       - name: Build firmware
-        run: pio run
+        run: pio run -e ${{ matrix.env }}
+
+      - name: Collect binaries
+        run: |
+          mkdir -p dist
+          for part in bootloader partitions firmware; do
+            cp ".pio/build/${{ matrix.env }}/${part}.bin" "dist/treadlink-${{ matrix.chip }}-${part}.bin"
+          done
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: firmware
-          path: |
-            .pio/build/seeed_xiao_esp32s3/firmware.bin
-            .pio/build/seeed_xiao_esp32s3/bootloader.bin
-            .pio/build/seeed_xiao_esp32s3/partitions.bin
+          name: firmware-${{ matrix.chip }}
+          path: dist/
+          if-no-files-found: error

@@ -5,111 +5,40 @@ on:
     tags:
       - "v*"
 
+permissions:
+  contents: read
+
 jobs:
-  build-and-release:
-    runs-on: ubuntu-latest
+  # Checks and builds with a read-only token
+  build:
+    uses: ./.github/workflows/build.yml
+
+  # Only downloads the artifacts and publishes them; runs no third-party code
+  release:
+    needs: build
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          python-version: "3.11"
+          persist-credentials: false
 
-      - name: Install PlatformIO
-        run: pip install platformio
-
-      - name: Build firmware
-        run: pio run
-
-      - name: Prepare release artifacts
-        run: |
-          mkdir -p release
-          cp .pio/build/seeed_xiao_esp32s3/firmware.bin release/treadlink-firmware.bin
-          cp .pio/build/seeed_xiao_esp32s3/bootloader.bin release/treadlink-bootloader.bin
-          cp .pio/build/seeed_xiao_esp32s3/partitions.bin release/treadlink-partitions.bin
+      - name: Download firmware
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: firmware-*
+          path: release
+          merge-multiple: true
 
       - name: Generate manifest for web flasher
         run: |
-          VERSION=${GITHUB_REF_NAME}
-          cat > release/manifest.json << EOF
-          {
-            "name": "TreadLink",
-            "version": "${VERSION}",
-            "builds": [
-              {
-                "chipFamily": "ESP32-S3",
-                "parts": [
-                  { "path": "treadlink-bootloader.bin", "offset": 0 },
-                  { "path": "treadlink-partitions.bin", "offset": 32768 },
-                  { "path": "treadlink-firmware.bin", "offset": 65536 }
-                ]
-              }
-            ]
-          }
-          EOF
+          jq --arg version "$GITHUB_REF_NAME" '.version = $version' docs/manifest.json > release/manifest.json
+          jq -r '.builds[].parts[].path' release/manifest.json | while read -r part; do
+            test -f "release/$part" || { echo "Missing $part"; exit 1; }
+          done
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            release/treadlink-firmware.bin
-            release/treadlink-bootloader.bin
-            release/treadlink-partitions.bin
-            release/manifest.json
-
-      - name: Update flash site manifest
-        run: |
-          VERSION=${GITHUB_REF_NAME}
-          BASE_URL="https://github.com/nathanmarlor/treadlink/releases/download/${VERSION}"
-          cat > docs/manifest.json << EOF
-          {
-            "name": "TreadLink",
-            "version": "${VERSION}",
-            "builds": [
-              {
-                "chipFamily": "ESP32-S3",
-                "parts": [
-                  { "path": "${BASE_URL}/treadlink-bootloader.bin", "offset": 0 },
-                  { "path": "${BASE_URL}/treadlink-partitions.bin", "offset": 32768 },
-                  { "path": "${BASE_URL}/treadlink-firmware.bin", "offset": 65536 }
-                ]
-              }
-            ]
-          }
-          EOF
-
-      - name: Commit updated manifest
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          VERSION=${GITHUB_REF_NAME}
-          BASE_URL="https://github.com/nathanmarlor/treadlink/releases/download/${VERSION}"
-          MANIFEST=$(cat <<MEOF
-          {
-            "name": "TreadLink",
-            "version": "${VERSION}",
-            "builds": [
-              {
-                "chipFamily": "ESP32-S3",
-                "parts": [
-                  { "path": "${BASE_URL}/treadlink-bootloader.bin", "offset": 0 },
-                  { "path": "${BASE_URL}/treadlink-partitions.bin", "offset": 32768 },
-                  { "path": "${BASE_URL}/treadlink-firmware.bin", "offset": 65536 }
-                ]
-              }
-            ]
-          }
-          MEOF
-          )
-          # Use GitHub API to update file directly on main
-          EXISTING=$(gh api repos/nathanmarlor/treadlink/contents/docs/manifest.json --jq .sha 2>/dev/null || echo "")
-          echo "${MANIFEST}" | gh api repos/nathanmarlor/treadlink/contents/docs/manifest.json \
-            -X PUT \
-            -f message="Update flash site manifest for ${VERSION}" \
-            -f content="$(echo "${MANIFEST}" | base64 -w0)" \
-            -f branch=main \
-            ${EXISTING:+-f sha="${EXISTING}"}
+        run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes

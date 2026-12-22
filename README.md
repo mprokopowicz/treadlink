@@ -1,18 +1,18 @@
 # TreadLink
 
+**This is a personal fork, kept for my own use.** For the original project, see [nathanmarlor/treadlink](https://github.com/nathanmarlor/treadlink).
+
 [![BuyMeCoffee][buymecoffeebadge]][buymecoffee]
 
-ESP32-S3 firmware that bridges a BLE treadmill (FTMS) to a Garmin watch by presenting as a Running Speed and Cadence (RSC) footpod sensor.
+ESP32 firmware that bridges a BLE treadmill (FTMS) to a Garmin watch by presenting as a Running Speed and Cadence (RSC) footpod sensor.
 
-Built for the [Seeed Studio XIAO ESP32-S3](https://www.seeedstudio.com/XIAO-ESP32S3-p-5627.html).
+Runs on the [Seeed Studio XIAO ESP32-S3](https://www.seeedstudio.com/XIAO-ESP32S3-p-5627.html) and the Elecrow ESP32-C3 Mini.
+
+Compared with the original, this fork adds the ESP32-C3, moves to ESP-IDF 6.1.1 and includes fixes from a code review.
 
 ## Install
 
-Flash directly from your browser — no tools required:
-
-**[Install TreadLink](https://nathanmarlor.github.io/treadlink/)** (Chrome/Edge, USB-C cable)
-
-Or download the binaries from the [latest release](https://github.com/nathanmarlor/treadlink/releases/latest).
+[Build from source](#building). This fork has no published release, so there is no browser installer or binary download.
 
 ## What it does
 
@@ -35,14 +35,24 @@ Treadmill ──BLE FTMS──> TreadLink ──BLE RSC──> Garmin Watch
 - **Auto-reconnect** — reconnects to saved treadmill with exponential backoff
 - **Treadmill control** — set speed, incline, start/stop via FTMS Control Point from the web UI
 - **WiFi web UI** — responsive single-page interface for configuration and live data
-- **Speed unit support** — km/h and mph throughout
+- **Speed unit support** — show km/h or mph, with a separate setting for treadmills that report mph
+- **WiFi fallback** — if your home network cannot be joined, the TreadLink hotspot comes back
+- **Access control** — your own hotspot password and an optional web PIN
 - **Simulated data** — diagnostics mode to test Garmin integration without a treadmill
 - **Status LED** — blink patterns indicate connection state
-- **Persistent config** — NVS storage for treadmill address, WiFi credentials, cadence settings
+- **Persistent config** — NVS storage for treadmill address, WiFi credentials, cadence settings and watch pairing
 
 ## Hardware
 
-- Seeed Studio XIAO ESP32-S3
+One of:
+
+| Board | PlatformIO environment | Status LED |
+|-------|------------------------|------------|
+| Seeed Studio XIAO ESP32-S3 | `seeed_xiao_esp32s3` | Orange LED, GPIO 21 |
+| Elecrow ESP32-C3 Mini | `esp32c3` | WS2812 RGB LED, GPIO 8 |
+
+Plus:
+
 - USB-C cable for power and initial flashing
 - Optional: 3D printed case (see [`case/`](case/))
 
@@ -51,32 +61,56 @@ Treadmill ──BLE FTMS──> TreadLink ──BLE RSC──> Garmin Watch
 A printable enclosure is provided in the `case/` directory:
 
 - **`TreadLink.3mf`** — ready-to-print 3MF file for the XIAO ESP32-S3
+- **`elecrow-c3-mini/`** — snap-fit case for the Elecrow ESP32-C3 Mini, without pin headers (not yet test-printed). `treadlink-c3-case.3mf` is the plain model, `treadlink-c3-case-X2D.3mf` a Bambu Studio project for the X2D. Change dimensions in `build_case.py` and run `uv run build_case.py`, which rebuilds the plain model only
 
 ## Building
 
 Requires [PlatformIO](https://platformio.org/).
 
+Name your board's environment with `-e`. Without it, PlatformIO builds, and tries to upload, both.
+
 ```bash
 # Build
-pio run
+pio run -e esp32c3                  # or: -e seeed_xiao_esp32s3
 
 # Flash
-pio run -t upload
+pio run -e esp32c3 -t upload
 
 # Monitor serial output
 pio device monitor
 ```
 
+Build settings live in `sdkconfig.defaults` and `sdkconfig.defaults.<chip>`. PlatformIO generates `sdkconfig.<environment>` from them once, so delete that file after changing the defaults.
+
+The web page is embedded in the firmware. After editing `components/web_server/web/index.html`, regenerate the header, then run the host tests (no board needed):
+
+```bash
+python3 tools/gen_index_html.py
+bash host_test/run.sh
+```
+
 ## Setup
 
-1. Flash firmware via the [web installer](https://nathanmarlor.github.io/treadlink/) or PlatformIO
+1. Flash the firmware with PlatformIO (see [Building](#building))
 2. Connect to the **TreadLink** WiFi AP (password: `treadlink`)
 3. Browse to `192.168.4.1`
 4. Scan for your treadmill and connect
 5. On your Garmin watch: Settings > Sensors > Add > search for "TreadLink"
 6. Start a treadmill run on Garmin — speed and cadence data will flow automatically
 
-To use your home WiFi instead of AP mode, configure WiFi STA credentials in the web UI settings.
+To use your home WiFi instead of AP mode, enter its name and password in the web UI settings. TreadLink then appears on your network with the hostname `treadlink`. If it cannot join within 30 seconds, for example because the password is wrong or the router is out of range, it also starts the **TreadLink** AP so that you can reach `192.168.4.1` and fix the settings. It keeps retrying your network in the background.
+
+## Settings
+
+| Setting | Use |
+|---------|-----|
+| TreadLink hotspot password | 8-63 characters. The default, `treadlink`, is public, so change it |
+| Web PIN | Optional, 4-16 characters without spaces. Needed to control the treadmill or change anything |
+| Show speed and distance in mph | Changes the web UI only |
+| Treadmill sends speed in mph | For treadmills that report and accept mph. Turn on if speeds read too low |
+| Cadence per foot | Turn on if the watch shows double your cadence |
+
+If you forget the web PIN or the hotspot password, erase the board and flash it again (`pio run -e <environment> -t erase`, then `-t upload`). This clears all settings.
 
 ## Web UI
 
@@ -85,7 +119,7 @@ The web interface provides:
 - **Live data** — speed, cadence, distance, incline updated in real time
 - **Treadmill scan & connect** — discover and pair BLE FTMS treadmills
 - **Treadmill control** — speed/incline sliders, presets, start/stop (when supported)
-- **Configuration** — WiFi mode, speed units, cadence estimation parameters
+- **Configuration** — WiFi mode, hotspot password, web PIN, speed units, cadence settings
 - **Simulate** — test Garmin integration without a treadmill
 - **Log viewer** — real-time event log for debugging
 

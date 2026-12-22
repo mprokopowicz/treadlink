@@ -17,6 +17,14 @@ typedef enum {
     FTMS_STATE_RECONNECTING,
 } ftms_state_t;
 
+// Result of the last control command (speed, incline, start, stop)
+typedef enum {
+    FTMS_CTRL_NONE,
+    FTMS_CTRL_PENDING,       // sent, waiting for the treadmill's response
+    FTMS_CTRL_OK,
+    FTMS_CTRL_FAILED,        // rejected, not answered or link lost
+} ftms_ctrl_result_t;
+
 typedef struct {
     uint8_t addr[6];
     uint8_t addr_type;
@@ -31,6 +39,7 @@ typedef void (*ftms_scan_cb_t)(const ftms_scan_result_t *result);
 esp_err_t ftms_client_init(ftms_data_cb_t data_cb, ftms_conn_cb_t conn_cb);
 void ftms_client_set_log_cb(void (*fn)(char, const char *, ...));
 void ftms_client_set_scan_cb(ftms_scan_cb_t cb);
+// scan_start and connect return ESP_ERR_INVALID_STATE while a treadmill is connected
 esp_err_t ftms_client_scan_start(void);
 esp_err_t ftms_client_scan_stop(void);
 esp_err_t ftms_client_connect(const uint8_t addr[6], uint8_t addr_type);
@@ -44,6 +53,7 @@ uint16_t ftms_client_get_reconnect_attempts(void);
 
 // FTMS Control Point — treadmill control
 bool ftms_client_has_control(void);
+ftms_ctrl_result_t ftms_client_get_control_result(void);
 esp_err_t ftms_client_set_target_speed(uint16_t speed_001kmh);
 esp_err_t ftms_client_set_target_incline(int16_t incline_01pct);
 esp_err_t ftms_client_start_treadmill(void);

@@ -6,6 +6,9 @@
 build/
 sdkconfig
 sdkconfig.old
+# Generated per environment; only the defaults files are tracked
+sdkconfig.*
+!sdkconfig.defaults*
 sdkconfig.*.old
 
 # Managed components (fetched by PlatformIO/IDF)

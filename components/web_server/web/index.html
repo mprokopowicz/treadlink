@@ -46,6 +46,7 @@ input,select{width:100%;padding:10px 12px;border:1px solid var(--card-border);bo
 input:focus,select:focus{border-color:var(--accent)}
 .form-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
 .form-label{font-size:0.72em;color:var(--text-sec);margin-bottom:4px}
+.form-hint{font-size:0.72em;color:var(--text-sec);margin-top:6px}
 .check-row{display:flex;align-items:center;gap:8px;padding:8px 0;cursor:pointer;font-size:0.88em}
 .check-row input[type="checkbox"]{width:18px;height:18px;accent-color:var(--accent);cursor:pointer;flex-shrink:0}
 .toast{position:fixed;bottom:24px;left:50%;transform:translateX(-50%);padding:10px 20px;border-radius:8px;font-size:0.85em;font-weight:500;opacity:0;transition:opacity 0.3s;pointer-events:none;z-index:10}
@@ -56,7 +57,7 @@ input:focus,select:focus{border-color:var(--accent)}
 .collapse-btn svg{width:16px;height:16px;fill:var(--text-sec);transition:transform 0.2s}
 .collapse-btn.open svg{transform:rotate(180deg)}
 .collapse-content{max-height:0;overflow:hidden;transition:max-height 0.3s}
-.collapse-content.open{max-height:800px}
+.collapse-content.open{max-height:1600px}
 .ctrl-group{margin-bottom:14px}
 .ctrl-label{font-size:0.72em;color:var(--text-sec);font-weight:500;margin-bottom:6px}
 .ctrl-label span{color:var(--text-sec)}
@@ -128,7 +129,7 @@ input:focus,select:focus{border-color:var(--accent)}
     </div>
     <div class="data-cell">
       <div class="data-val inactive" id="val-stride">--</div>
-      <div class="data-unit">stride cm</div>
+      <div class="data-unit">step cm</div>
       <div class="data-source" id="src-stride"></div>
     </div>
   </div>
@@ -268,11 +269,21 @@ input:focus,select:focus{border-color:var(--accent)}
       </select>
       <div id="sta-fields" style="display:none;margin-top:8px">
         <input type="text" id="cfg-ssid" maxlength="32" placeholder="Network name" style="margin-bottom:8px">
-        <input type="password" id="cfg-pass" maxlength="64" placeholder="Password">
+        <input type="password" id="cfg-pass" maxlength="64" placeholder="Password (blank = unchanged)" autocomplete="new-password">
+        <div class="form-hint">A new network name needs its password again. If the network cannot be joined, the TreadLink hotspot appears after 30 seconds.</div>
       </div>
 
+      <div class="section-label">Security</div>
+      <div class="form-label">TreadLink hotspot password (8-63 characters)</div>
+      <input type="password" id="cfg-ap-pass" maxlength="63" placeholder="Blank = unchanged" autocomplete="new-password" style="margin-bottom:8px">
+      <div class="form-label">Web PIN (optional, 4-16 characters)</div>
+      <input type="password" id="cfg-pin" maxlength="16" placeholder="No PIN" autocomplete="new-password">
+      <label class="check-row" id="cfg-pin-clear-row" style="display:none"><input type="checkbox" id="cfg-pin-clear"><span>Remove PIN</span></label>
+
       <div class="section-label">Options</div>
-      <label class="check-row"><input type="checkbox" id="cfg-mph"><span>Treadmill reports speed in mph</span></label>
+      <label class="check-row"><input type="checkbox" id="cfg-mph"><span>Show speed and distance in mph</span></label>
+      <label class="check-row"><input type="checkbox" id="cfg-tm-mph"><span>Treadmill sends speed in mph (only if speeds read too low)</span></label>
+      <label class="check-row"><input type="checkbox" id="cfg-cad-foot"><span>Cadence per foot (if the watch shows double)</span></label>
       <label class="check-row"><input type="checkbox" id="cfg-auto"><span>Auto-connect on boot</span></label>
 
       <button class="btn btn-accent" onclick="saveConfig()" style="margin-top:14px">Save Settings</button>
@@ -297,6 +308,43 @@ const $ = id => document.getElementById(id);
 let lastLogId = 0;
 let isMph = false;
 let tmConnected = false;
+let bootId = null;
+let pinSet = false;
+let pinAsked = false;
+
+// --- POST requests (JSON, with the optional PIN) ---
+let pin = '';
+try { pin = localStorage.getItem('treadlink_pin') || ''; } catch(e) {}
+
+function setPin(p) {
+  pin = /^[!-~]*$/.test(p) ? p : '';
+  try { localStorage.setItem('treadlink_pin', pin); } catch(e) {}
+}
+
+function postOptions(body, sentPin) {
+  const headers = {'Content-Type':'application/json'};
+  if (sentPin) headers['X-TreadLink-PIN'] = sentPin;
+  return {method:'POST', headers: headers, body: JSON.stringify(body || {})};
+}
+
+// Asks for the PIN when the device wants one, and retries once
+async function apiPost(url, body) {
+  const sent = pin;
+  const r = await fetch(url, postOptions(body, sent));
+  if (r.status !== 401) return r;
+  if (pin === sent) { // not already entered for another request
+    const p = window.prompt(sent ? 'Wrong PIN. Enter the TreadLink PIN:' : 'Enter the TreadLink PIN:');
+    if (!p) return r;
+    setPin(p.trim());
+  }
+  return fetch(url, postOptions(body, pin));
+}
+
+function postError(r, fallback) {
+  if (r.status === 401) return 'PIN required';
+  if (r.status === 409) return 'Disconnect the treadmill first';
+  return fallback;
+}
 
 function rssiIcon(rssi) {
   const bars = rssi > -50 ? 4 : rssi > -65 ? 3 : rssi > -80 ? 2 : 1;
@@ -377,8 +425,27 @@ function updateDataGrid(d, source) {
 }
 
 function updateStatus(d) {
+  // The device restarted: log ids start again and settings may have changed
+  if (bootId !== null && d.boot_id !== bootId) {
+    lastLogId = 0;
+    $('log-box').innerHTML = '';
+    ctrlAwait = null;
+    loadConfig();
+  }
+  bootId = d.boot_id;
+
   tmConnected = d.treadmill_connected;
-  isMph = d.speed_is_mph;
+  if (isMph !== d.speed_is_mph) {
+    isMph = d.speed_is_mph;
+    applyUnits();
+  }
+
+  // Never simulate over a real treadmill
+  if (tmConnected && simActive) simStop(false);
+  $('sim-toggle-btn').disabled = tmConnected;
+  simUpdateBanner();
+
+  checkControlResult(d);
 
   $('dot-tm').className = 'conn-dot ' + (d.treadmill_connected ? 'on' : 'off');
   if (d.treadmill_connected) {
@@ -415,6 +482,12 @@ function updateStatus(d) {
   // Show control panel when treadmill supports it
   const showCtrl = d.treadmill_connected && d.has_control;
   $('control-card').style.display = showCtrl ? '' : 'none';
+  // Ask early, so the emergency stop is not held up by the question later
+  if (showCtrl && pinSet && !pin && !pinAsked) {
+    pinAsked = true;
+    const p = window.prompt('Enter the TreadLink PIN to control the treadmill:');
+    if (p) setPin(p.trim());
+  }
   if (showCtrl) {
     syncControlFromStatus(d);
   } else if (!d.treadmill_connected) {
@@ -430,9 +503,9 @@ function updateStatus(d) {
   } else if (simActive) {
     // Show simulated values in grid
     const simData = {
-      speed_kmh: simDisplayKmh(),
-      cadence_spm: simEstCadence(),
-      distance_m: 0,
+      speed_kmh: simSpeedKmh,
+      cadence_spm: simResult.cadence_spm,
+      distance_m: simResult.distance_m,
       incline_pct: simIncline
     };
     updateDataGrid(simData, 'sim');
@@ -467,8 +540,9 @@ async function doScan() {
   $('btn-scan').textContent = 'Scanning\u2026';
   $('scan-list').innerHTML = '';
   try {
-    await fetch('/api/scan', {method:'POST'});
-    for (let i = 0; i < 5; i++) {
+    const scan = await apiPost('/api/scan');
+    if (!scan.ok) showToast(postError(scan, 'Scan failed'), false);
+    for (let i = 0; scan.ok && i < 5; i++) {
       await new Promise(r => setTimeout(r, 2000));
       const r = await fetch('/api/scan/results');
       if (!r.ok) continue;
@@ -486,7 +560,7 @@ async function doScan() {
           ev.stopPropagation();
           this.disabled = true;
           this.textContent = 'Connecting\u2026';
-          doConnect(d.addr, d.addr_type, name);
+          doConnect(d.addr, d.addr_type, name, this);
         });
         $('scan-list').appendChild(li);
       });
@@ -497,21 +571,27 @@ async function doScan() {
   $('btn-scan').textContent = 'Scan for Treadmills';
 }
 
-async function doConnect(addr, addrType, name) {
+async function doConnect(addr, addrType, name, btn) {
+  let error = 'Connect failed';
   try {
-    await fetch('/api/connect', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({addr: addr, addr_type: addrType, name: name || ''})
-    });
+    const r = await apiPost('/api/connect', {addr: addr, addr_type: addrType, name: name || ''});
+    if (r.ok) return;
+    error = postError(r, error);
   } catch(e) {}
+  showToast(error, false);
+  btn.disabled = false;
+  btn.textContent = 'Connect';
 }
 
 async function doDisconnect() {
-  try { await fetch('/api/disconnect', {method:'POST'}); } catch(e) {}
+  try {
+    const r = await apiPost('/api/disconnect');
+    if (!r.ok) showToast(postError(r, 'Disconnect failed'), false);
+  } catch(e) {}
 }
 
 async function doStopReconnect() {
-  try { await fetch('/api/disconnect', {method:'POST'}); } catch(e) {}
+  await doDisconnect();
 }
 
 async function doStopAndScan() {
@@ -537,6 +617,14 @@ async function loadConfig() {
     $('cfg-ssid').value = c.wifi_ssid || '';
     $('cfg-pass').value = '';
     $('cfg-mph').checked = c.speed_is_mph;
+    $('cfg-tm-mph').checked = c.treadmill_sends_mph;
+    $('cfg-cad-foot').checked = c.cadence_per_foot;
+    $('cfg-ap-pass').value = '';
+    pinSet = c.pin_set;
+    $('cfg-pin').value = '';
+    $('cfg-pin').placeholder = pinSet ? 'PIN set (blank = unchanged)' : 'No PIN';
+    $('cfg-pin-clear').checked = false;
+    $('cfg-pin-clear-row').style.display = pinSet ? '' : 'none';
     $('cfg-auto').checked = c.auto_connect;
     toggleStaFields();
   } catch(e) {}
@@ -550,19 +638,33 @@ async function saveConfig() {
     wifi_ssid: $('cfg-ssid').value,
     wifi_pass: $('cfg-pass').value,
     speed_is_mph: $('cfg-mph').checked,
+    treadmill_sends_mph: $('cfg-tm-mph').checked,
+    cadence_per_foot: $('cfg-cad-foot').checked,
     auto_connect: $('cfg-auto').checked
   };
+  if (body.wifi_mode === 1 && !body.wifi_ssid) {
+    showToast('Enter a network name', false);
+    return;
+  }
+  if ($('cfg-ap-pass').value) body.ap_pass = $('cfg-ap-pass').value;
+  if ($('cfg-pin-clear').checked) body.web_pin = '';
+  else if ($('cfg-pin').value) body.web_pin = $('cfg-pin').value;
+  // Typed once into a hidden field (or autofilled): show it before it locks
+  const secrets = [];
+  if (body.ap_pass) secrets.push('Hotspot password: ' + body.ap_pass);
+  if (body.web_pin) secrets.push('Web PIN: ' + body.web_pin);
+  if (secrets.length && !window.confirm(secrets.join('\n') +
+      '\n\nWrite this down: if it is lost you may have to erase the device. Save?')) return;
   try {
-    const r = await fetch('/api/config', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify(body)
-    });
+    const r = await apiPost('/api/config', body);
     const d = await r.json();
-    if (d.restart) {
-      showToast('Settings saved, restarting...', true);
-    } else {
-      showToast(r.ok ? 'Settings saved' : 'Save failed', r.ok);
+    if (!r.ok) {
+      showToast(d.msg || 'Save failed', false);
+      return;
     }
+    if (body.web_pin !== undefined) setPin(body.web_pin);
+    showToast(d.restart ? 'Settings saved, restarting...' : 'Settings saved', true);
+    if (!d.restart) loadConfig();
   } catch(e) { showToast('Save failed', false); }
 }
 
@@ -599,7 +701,8 @@ function esc(s) { const d = document.createElement('div'); d.textContent = s; re
 let ctrlSpeedKmh = 0;
 let ctrlIncline = 0;
 let ctrlUserDragging = false;
-let ctrlLastMph = null;
+let ctrlAwait = null; // command the treadmill has not answered yet
+let ctrlSeq = 0;      // counts the commands the user has given
 
 const KMH_TO_MPH = 1 / 1.60934;
 const MPH_TO_KMH = 1.60934;
@@ -632,7 +735,7 @@ function buildPresets() {
     btn.textContent = p.label + ' ' + (isMph ? displayVal.toFixed(1) : displayVal.toFixed(0));
     btn.addEventListener('click', function() {
       setCtrlSpeed(p.kmh);
-      sendControl({action:'set_speed', speed_kmh: ctrlDisplaySpeed(p.kmh)});
+      sendControl({action:'set_speed', speed_kmh: p.kmh});
     });
     c.appendChild(btn);
   });
@@ -661,7 +764,7 @@ function ctrlAdj(type, delta) {
     const newDisplay = Math.max(0, Math.min(ctrlMaxSpeed(), curDisplay + delta));
     const newKmh = ctrlToKmh(newDisplay);
     setCtrlSpeed(newKmh);
-    sendControl({action:'set_speed', speed_kmh: ctrlDisplaySpeed(newKmh)});
+    sendControl({action:'set_speed', speed_kmh: newKmh});
   } else {
     const v = Math.max(-5, Math.min(15, ctrlIncline + delta));
     setCtrlIncline(v);
@@ -680,7 +783,7 @@ $('ctrl-speed').addEventListener('input', function() {
 });
 $('ctrl-speed').addEventListener('change', function() {
   ctrlUserDragging = false;
-  sendControl({action:'set_speed', speed_kmh: ctrlDisplaySpeed(ctrlSpeedKmh)});
+  sendControl({action:'set_speed', speed_kmh: ctrlSpeedKmh});
 });
 
 $('ctrl-incline').addEventListener('input', function() {
@@ -692,67 +795,100 @@ $('ctrl-incline').addEventListener('change', function() {
   sendControl({action:'set_incline', incline_pct: ctrlIncline});
 });
 
-async function sendControl(body) {
-  const st = $('ctrl-status');
+function ctrlFeedback(text, color) {
+  $('ctrl-status').textContent = text;
+  $('ctrl-status').style.color = 'var(--' + color + ')';
+}
+
+function setRunning(running) {
+  $('ctrl-start-btn').textContent = running ? 'Running' : 'Start';
+  $('ctrl-start-btn').style.background = running ? 'var(--green)' : '';
+}
+
+function controlText(body) {
+  if (body.action === 'set_speed') return 'Speed \u2192 ' + ctrlDisplaySpeed(body.speed_kmh).toFixed(1) + ' ' + ctrlSpeedUnit();
+  if (body.action === 'set_incline') return 'Incline \u2192 ' + body.incline_pct.toFixed(1) + '%';
+  return body.action === 'start' ? 'Start' : 'Stop';
+}
+
+function controlDone(cmd) {
+  ctrlFeedback(cmd.action === 'start' ? 'Started' : cmd.action === 'stop' ? 'Stopped' : cmd.text, 'green');
+  if (cmd.onOk) cmd.onOk();
+}
+
+function controlFailed(cmd, reason) {
+  ctrlFeedback(cmd.action === 'stop' ? 'STOP FAILED - use the treadmill\'s own stop button' : reason, 'red');
+}
+
+// Returns 'ok', 'sent' (no answer yet) or an error. quiet: no feedback.
+async function sendControl(body, onOk, quiet) {
+  const cmd = {action: body.action, text: controlText(body), onOk: onOk};
+  if (!quiet) ctrlSeq++;
+  let result = 'connection';
   try {
-    const r = await fetch('/api/control', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify(body)
-    });
+    const r = await apiPost('/api/control', body);
     const d = await r.json();
-    if (d.error === 'no_control') {
-      st.textContent = 'Treadmill does not support remote control';
-      st.style.color = 'var(--red)';
-    } else if (d.error) {
-      st.textContent = 'Command failed';
-      st.style.color = 'var(--red)';
-    } else {
-      // Show what was sent
-      if (body.action === 'set_speed') {
-        const display = isMph ? (body.speed_kmh).toFixed(1) + ' mph' : (body.speed_kmh).toFixed(1) + ' km/h';
-        st.textContent = 'Speed \u2192 ' + display;
-      } else if (body.action === 'set_incline') {
-        st.textContent = 'Incline \u2192 ' + body.incline_pct.toFixed(1) + '%';
-      } else if (body.action === 'start') {
-        st.textContent = 'Started';
-      } else if (body.action === 'stop') {
-        st.textContent = 'Stopped';
-      } else {
-        st.textContent = 'Sent';
-      }
-      st.style.color = 'var(--green)';
-    }
-  } catch(e) {
-    st.textContent = 'Connection error';
-    st.style.color = 'var(--red)';
+    result = d.error || d.status;
+  } catch(e) {}
+  if (quiet) return result;
+
+  ctrlAwait = null;
+  if (result === 'ok') {
+    controlDone(cmd);
+  } else if (result === 'sent') {
+    ctrlFeedback(cmd.text + ' sent, waiting for the treadmill\u2026', 'yellow');
+    ctrlAwait = cmd;
+  } else {
+    const reasons = {
+      connection: 'Connection error',
+      rejected: 'Treadmill rejected the command',
+      no_control: 'Treadmill does not support remote control',
+      bad_pin: 'PIN required'
+    };
+    controlFailed(cmd, reasons[result] || 'Command failed');
   }
+  return result;
+}
+
+// A late answer from the treadmill, seen in the status poll
+function checkControlResult(d) {
+  if (!ctrlAwait || d.control_result === 'pending') return;
+  if (d.control_result === 'ok') controlDone(ctrlAwait);
+  else if (d.control_result === 'failed') controlFailed(ctrlAwait, 'Treadmill rejected the command');
+  ctrlAwait = null;
 }
 
 function ctrlStart() {
-  sendControl({action:'start'});
-  $('ctrl-start-btn').textContent = 'Running';
-  $('ctrl-start-btn').style.background = 'var(--green)';
+  sendControl({action:'start'}, function() { setRunning(true); });
 }
 let ctrlStopPending = false;
-function ctrlStop() {
-  sendControl({action:'stop'});
-  sendControl({action:'set_speed', speed_kmh: 0});
-  setCtrlSpeed(0);
-  $('ctrl-start-btn').textContent = 'Start';
-  $('ctrl-start-btn').style.background = '';
+let ctrlStopTimer = null;
+async function ctrlStop() {
   ctrlStopPending = true;
-  setTimeout(function() { ctrlStopPending = false; }, 5000);
+  clearTimeout(ctrlStopTimer);
+  ctrlStopTimer = setTimeout(function() { ctrlStopPending = false; }, 5000);
+  const stop = sendControl({action:'stop'}, function() { setRunning(false); });
+  const seq = ctrlSeq;
+  const result = await stop;
+  if (result === 'ok' || result === 'sent') {
+    setCtrlSpeed(0);
+    setRunning(false);
+  } else {
+    ctrlStopPending = false; // keep following the live speed
+  }
+  if (result === 'bad_pin') return;
+  // Zero the target speed as well. The device only tracks the latest command,
+  // so hear about the stop first (it gives up on an answer after 5 s).
+  for (let i = 0; i < 12 && ctrlAwait && seq === ctrlSeq; i++) {
+    await new Promise(r => setTimeout(r, 500));
+  }
+  if (seq !== ctrlSeq) return; // a newer command must not be overridden
+  ctrlAwait = null;
+  await sendControl({action:'set_speed', speed_kmh: 0}, null, true);
 }
 
 function syncControlFromStatus(d) {
   if (!d.has_control || ctrlUserDragging || simActive || ctrlStopPending) return;
-
-  if (ctrlLastMph !== isMph) {
-    ctrlLastMph = isMph;
-    ctrlSetupSlider();
-    buildPresets();
-    setCtrlSpeed(ctrlSpeedKmh);
-  }
 
   if (d.treadmill_connected && d.speed_kmh > 0) {
     const step = isMph ? 0.5 * MPH_TO_KMH : 0.5;
@@ -779,12 +915,14 @@ let simSpeedKmh = 0;
 let simIncline = 0;
 let simActive = false;
 let simInterval = null;
+let simResult = {cadence_spm: 0, distance_m: 0}; // as computed by the device
 
-function simDisplayKmh() { return simSpeedKmh; }
-function simEstCadence() {
-  // Mirror data_bridge estimation for display
-  if (simSpeedKmh < 0.1) return 0;
-  return Math.min(254, Math.max(0, Math.round(simSpeedKmh * 1.4 + 120)));
+function applyUnits() {
+  ctrlSetupSlider();
+  buildPresets();
+  setCtrlSpeed(ctrlSpeedKmh);
+  simSetupSlider();
+  simUpdateDisplay();
 }
 
 function simSetupSlider() {
@@ -827,10 +965,14 @@ $('sim-incline').addEventListener('input', function() {
 
 async function simSend() {
   try {
-    await fetch('/api/simulate', {
-      method:'POST', headers:{'Content-Type':'application/json'},
-      body: JSON.stringify({speed_kmh: ctrlDisplaySpeed(simSpeedKmh), incline_pct: simIncline})
-    });
+    const r = await apiPost('/api/simulate', {speed_kmh: simSpeedKmh, incline_pct: simIncline});
+    if (r.ok) {
+      const d = await r.json();
+      if (simActive) simResult = d;
+    } else if (simActive && (r.status === 401 || r.status === 409)) {
+      showToast(postError(r, 'Simulation stopped'), false);
+      simStop(false);
+    }
   } catch(e) {}
 }
 
@@ -842,7 +984,7 @@ function simUpdateBanner() {
     b.textContent = 'Simulating ' + spd + ' ' + unit + ', ' + simIncline.toFixed(1) + '% incline';
     b.className = 'sim-banner active';
   } else {
-    b.textContent = 'Inactive';
+    b.textContent = tmConnected ? 'Unavailable while a treadmill is connected' : 'Inactive';
     b.className = 'sim-banner inactive';
   }
 }
@@ -858,8 +1000,10 @@ function simToggle() {
   simInterval = setInterval(function() { simSend(); simUpdateBanner(); }, 1000);
 }
 
-function simStop() {
+// send: also tell the device to go to zero
+function simStop(send = true) {
   simActive = false;
+  simResult = {cadence_spm: 0, distance_m: 0};
   if (simInterval) { clearInterval(simInterval); simInterval = null; }
   $('sim-toggle-btn').textContent = 'Start Simulating';
   $('sim-toggle-btn').style.background = '';
@@ -867,10 +1011,7 @@ function simStop() {
   simSpeedKmh = 0; simIncline = 0;
   simUpdateDisplay();
   simUpdateBanner();
-  fetch('/api/simulate', {
-    method:'POST', headers:{'Content-Type':'application/json'},
-    body: JSON.stringify({speed_kmh: 0, incline_pct: 0})
-  }).catch(()=>{});
+  if (send) apiPost('/api/simulate', {speed_kmh: 0, incline_pct: 0}).catch(()=>{});
 }
 
 simSetupSlider();
@@ -886,7 +1027,9 @@ pollLog();
 
 window.addEventListener('beforeunload', function() {
   if (simActive) {
-    navigator.sendBeacon('/api/simulate', JSON.stringify({speed_kmh: 0, incline_pct: 0}));
+    const opts = postOptions({speed_kmh: 0, incline_pct: 0}, pin);
+    opts.keepalive = true; // outlives the page
+    fetch('/api/simulate', opts).catch(()=>{});
   }
 });
 
