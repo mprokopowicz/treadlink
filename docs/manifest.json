@@ -7,7 +7,8 @@
       "parts": [
         { "path": "treadlink-esp32s3-bootloader.bin", "offset": 0 },
         { "path": "treadlink-esp32s3-partitions.bin", "offset": 32768 },
-        { "path": "treadlink-esp32s3-firmware.bin", "offset": 65536 }
+        { "path": "treadlink-esp32s3-firmware.bin", "offset": 65536 },
+        { "path": "treadlink-esp32s3-ota_data_initial.bin", "offset": 3997696 }
       ]
     },
     {
@@ -15,7 +16,8 @@
       "parts": [
         { "path": "treadlink-esp32c3-bootloader.bin", "offset": 0 },
         { "path": "treadlink-esp32c3-partitions.bin", "offset": 32768 },
-        { "path": "treadlink-esp32c3-firmware.bin", "offset": 65536 }
+        { "path": "treadlink-esp32c3-firmware.bin", "offset": 65536 },
+        { "path": "treadlink-esp32c3-ota_data_initial.bin", "offset": 3997696 }
       ]
     }
   ]

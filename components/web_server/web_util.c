@@ -94,11 +94,20 @@ bool web_util_origin_matches(const char *origin, const char *host)
     return strncasecmp(origin, "http://", 7) == 0 && strcasecmp(origin + 7, host) == 0;
 }
 
-bool web_util_is_json_type(const char *content_type)
+static bool is_type(const char *content_type, const char *expected)
 {
-    static const char json[] = "application/json";
-    size_t n = sizeof(json) - 1;
-    if (strncasecmp(content_type, json, n) != 0) return false;
+    size_t n = strlen(expected);
+    if (strncasecmp(content_type, expected, n) != 0) return false;
     char next = content_type[n];
     return next == '\0' || next == ';' || next == ' ' || next == '\t';
+}
+
+bool web_util_is_json_type(const char *content_type)
+{
+    return is_type(content_type, "application/json");
+}
+
+bool web_util_is_binary_type(const char *content_type)
+{
+    return is_type(content_type, "application/octet-stream");
 }

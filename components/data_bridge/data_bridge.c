@@ -16,25 +16,25 @@ static float s_cadence_offset = 120.0f;
 static bool s_treadmill_sends_mph = false;
 static bool s_cadence_per_foot = false;
 
-// Distance sent to the watch. It never decreases. Kept as a double so that the
-// fractions added by each sample are not lost.
+// Distance sent to the watch, integrated from speed. It never decreases. Kept as
+// a double so that the fractions added by each sample are not lost.
 static double s_total_distance_dm;
 static int64_t s_last_update_us;      // For speed integration, 0 when stopped
 
-// Treadmill odometer tracking
-static bool s_odometer_seen;          // Has reported a non-zero distance
-static bool s_odometer_zeroed;        // Has read 0 since s_odometer_last_m
-static uint32_t s_odometer_last_m;
-static double s_odometer_offset_dm;   // Added to the odometer reading
+// The web UI shows the distance of the treadmill's current session. The
+// treadmill's own distance counter is only used to see a new session start:
+// its unit cannot be trusted (some count in steps of 10 m, not 1 m).
+static double s_session_start_dm;
+static uint32_t s_counter_last;       // Last non-zero reading
+static double s_counter_zero_dm;      // Total when it dropped to 0, or < 0
 
 // Last converted speed for UI
 static float s_display_speed_kmh;
 
 #define RUNNING_THRESHOLD_KMH 6.0f
 #define MPH_TO_KMH 1.60934f
-// How far the total may run ahead of the odometer before the odometer is
-// re-based onto it
-#define ODOMETER_REBASE_DM 100.0
+// Moved this far while the counter read 0: not just a stray reading
+#define NEW_SESSION_DM 50.0
 
 static void lock(void)
 {
@@ -63,34 +63,32 @@ static void log_config(const char *what, const treadlink_config_t *config)
 }
 
 // Call with s_lock held
-static void apply_odometer(uint32_t odometer_m)
+static void track_session(uint32_t counter)
 {
-    double odometer_dm = odometer_m * 10.0;
-
-    if (!s_odometer_seen) {
-        s_odometer_seen = true;
-        s_odometer_offset_dm = s_total_distance_dm > odometer_dm
-                                   ? s_total_distance_dm - odometer_dm : 0.0;
-    } else if (odometer_m == 0) {
-        // A new session, or a stray 0 (e.g. while paused): hold the total until
-        // the next reading tells which. Re-basing on 0 here would count the
-        // whole distance twice if the old value came back.
-        s_odometer_zeroed = true;
+    if (counter == 0) {
+        // A new session, or a stray 0 (e.g. while paused): the next reading
+        // tells which
+        if (s_counter_last > 0 && s_counter_zero_dm < 0) {
+            s_counter_zero_dm = s_total_distance_dm;
+        }
         return;
-    } else if (odometer_m < s_odometer_last_m) {
-        // The treadmill restarted its odometer: carry on from the current
-        // total. If it was seen at 0, this reading is all new distance.
-        s_odometer_offset_dm = s_total_distance_dm - (s_odometer_zeroed ? 0.0 : odometer_dm);
-    } else if (s_total_distance_dm - (s_odometer_offset_dm + odometer_dm) > ODOMETER_REBASE_DM) {
-        // Distance was integrated without the odometer (e.g. a simulation)
-        s_odometer_offset_dm = s_total_distance_dm - odometer_dm;
     }
-    s_odometer_zeroed = false;
-    s_odometer_last_m = odometer_m;
+    // A counter in coarse steps can restart on the same value as the last short
+    // walk ended on. A stray 0 covers no distance, a new session does.
+    bool restarted_at_same = s_counter_zero_dm >= 0 && counter == s_counter_last &&
+                             s_total_distance_dm - s_counter_zero_dm > NEW_SESSION_DM;
+    if (counter < s_counter_last || restarted_at_same) {
+        s_session_start_dm = s_counter_zero_dm >= 0 ? s_counter_zero_dm : s_total_distance_dm;
+    }
+    s_counter_last = counter;
+    s_counter_zero_dm = -1.0;
+}
 
-    if (s_odometer_offset_dm + odometer_dm > s_total_distance_dm) {
-        s_total_distance_dm = s_odometer_offset_dm + odometer_dm;
-    }
+// Call with s_lock held
+static void fill_distance(rsc_data_t *rsc)
+{
+    rsc->total_distance_dm = (uint32_t)s_total_distance_dm;
+    rsc->session_distance_dm = (uint32_t)(s_total_distance_dm - s_session_start_dm);
 }
 
 void data_bridge_init(const treadlink_config_t *config)
@@ -103,10 +101,9 @@ void data_bridge_init(const treadlink_config_t *config)
     apply_config(config);
     s_total_distance_dm = 0.0;
     s_last_update_us = 0;
-    s_odometer_seen = false;
-    s_odometer_zeroed = false;
-    s_odometer_last_m = 0;
-    s_odometer_offset_dm = 0.0;
+    s_session_start_dm = 0.0;
+    s_counter_last = 0;
+    s_counter_zero_dm = -1.0;
     s_display_speed_kmh = 0.0f;
     unlock();
 
@@ -136,7 +133,7 @@ rsc_data_t data_bridge_convert(const ftms_treadmill_data_t *ftms, bool apply_uni
     s_display_speed_kmh = speed_kmh;
 
     float speed_mps = speed_kmh / 3.6f;
-    rsc.speed_256ths_mps = (uint16_t)(speed_mps * 256.0f);
+    rsc.speed_256ths_mps = (uint16_t)(speed_mps * 256.0f + 0.5f);
 
     // Walking vs running (use corrected speed)
     rsc.is_running = (speed_kmh > RUNNING_THRESHOLD_KMH);
@@ -162,15 +159,13 @@ rsc_data_t data_bridge_convert(const ftms_treadmill_data_t *ftms, bool apply_uni
     float dt_s = s_last_update_us > 0 ? (now_us - s_last_update_us) / 1000000.0f : 0.0f;
     s_last_update_us = speed_mps > 0.01f ? now_us : 0; // reset timer when stopped
 
-    // Distance: prefer the treadmill odometer, fall back to speed integration.
-    // An odometer that has only ever read 0 is treated as absent; after that,
-    // 0 is a real reading (the treadmill started a new session).
-    if (ftms->has_distance && (s_odometer_seen || ftms->total_distance_m > 0)) {
-        apply_odometer(ftms->total_distance_m);
-    } else if (speed_mps > 0.01f && dt_s > 0.0f && dt_s < 5.0f) {
+    if (speed_mps > 0.01f && dt_s > 0.0f && dt_s < 5.0f) {
         s_total_distance_dm += (double)speed_mps * dt_s * 10.0;
     }
-    rsc.total_distance_dm = (uint32_t)s_total_distance_dm;
+    if (ftms->has_distance) {
+        track_session(ftms->total_distance_m);
+    }
+    fill_distance(&rsc);
 
     unlock();
     return rsc;
@@ -183,7 +178,7 @@ rsc_data_t data_bridge_stop(void)
     lock();
     s_display_speed_kmh = 0.0f;
     s_last_update_us = 0;
-    rsc.total_distance_dm = (uint32_t)s_total_distance_dm;
+    fill_distance(&rsc);
     unlock();
 
     return rsc;

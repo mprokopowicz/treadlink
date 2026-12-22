@@ -1,5 +1,6 @@
 #include <string.h>
 #include "esp_log.h"
+#include "esp_ota_ops.h"
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -14,11 +15,15 @@
 #include "data_bridge.h"
 #include "wifi_manager.h"
 #include "web_server.h"
+#include "ota_update.h"
 
 static const char *TAG = "treadlink";
 
 // Silence after which the belt is reported as stopped
 #define STALE_DATA_US (5 * 1000 * 1000)
+// A freshly uploaded firmware is on probation: if it restarts before this much
+// uptime, the bootloader goes back to the previous one
+#define UPDATE_CONFIRM_US (30 * 1000 * 1000)
 
 static treadlink_config_t s_config;
 
@@ -147,9 +152,14 @@ static void on_garmin_connection(bool connected)
 static void watchdog_task(void *arg)
 {
     esp_task_wdt_add(NULL);
+    bool confirmed = false;
 
     while (1) {
         esp_task_wdt_reset();
+        if (!confirmed && esp_timer_get_time() > UPDATE_CONFIRM_US) {
+            if (ota_update_confirm()) web_log('I', "Firmware update confirmed");
+            confirmed = true;
+        }
         update_led_state();
         restart_rsc_adv_if_needed();
 
@@ -216,6 +226,10 @@ void app_main(void)
             web_log('I', "Auto-connecting to %s", s_config.treadmill_addr);
             ftms_client_connect(addr, s_config.treadmill_addr_type);
         }
+    }
+
+    if (esp_ota_get_last_invalid_partition() != NULL) {
+        web_log('W', "A firmware update failed to start and was rolled back");
     }
 
     // Watchdog task — monitors system health

@@ -63,6 +63,7 @@ static uint16_t s_svc_start_handle;
 static uint16_t s_svc_end_handle;
 static uint16_t s_treadmill_data_end_handle;
 static uint16_t s_control_point_end_handle;
+static uint8_t s_control_point_props;
 static uint16_t s_cccd_handle;
 
 // Control command tracking
@@ -148,12 +149,14 @@ static int write_control_point(const uint8_t *cmd, uint16_t len)
                                 ftms_on_cp_write, (void *)(uintptr_t)cmd[0]);
 }
 
-static void retry_request_control(void)
+// cause and code say how the last attempt failed
+static void retry_request_control(const char *cause, int code)
 {
     if (s_control_retries >= CONTROL_MAX_RETRIES) {
-        ESP_LOGW(TAG, "Treadmill refused control, giving up");
+        ESP_LOGW(TAG, "Treadmill refused control (%s %d), giving up", cause, code);
         if (s_web_log_fn) {
-            s_web_log_fn('E', "Treadmill refused control");
+            s_web_log_fn('E', "Treadmill refused control (%s %d, properties 0x%02X)",
+                         cause, code, s_control_point_props);
         }
         return;
     }
@@ -170,7 +173,7 @@ static void request_control(void)
     int rc = write_control_point(&cmd, 1);
     if (rc != 0) {
         ESP_LOGW(TAG, "Request control write failed: %d", rc);
-        retry_request_control();
+        retry_request_control("local error", rc);
     }
 }
 
@@ -276,7 +279,7 @@ static int ftms_on_cp_write(uint16_t conn_handle, const struct ble_gatt_error *e
     if (error->status == BLE_HS_ENOTCONN) return 0;
 
     if (opcode == FTMS_CP_REQUEST_CONTROL) {
-        retry_request_control();
+        retry_request_control("write error", error->status);
     } else if (opcode == s_pending_opcode && s_control_result == FTMS_CTRL_PENDING) {
         s_control_result = FTMS_CTRL_FAILED;
         if (s_web_log_fn) {
@@ -301,7 +304,7 @@ static void handle_control_response(uint8_t opcode, uint8_t result)
             s_control_retries = 0;
             ESP_LOGI(TAG, "Treadmill control acquired");
         } else {
-            retry_request_control();
+            retry_request_control("result", result);
         }
         return;
     }
@@ -313,9 +316,11 @@ static void handle_control_response(uint8_t opcode, uint8_t result)
         s_web_log_fn('E', "Treadmill rejected command 0x%02X (result 0x%02X)", opcode, result);
     }
     if (result == FTMS_CP_CONTROL_NOT_PERMITTED) {
-        // The console took control back: ask for it again
-        s_control_acquired = false;
-        retry_request_control();
+        // The console took control back: ask for it again. s_control_acquired
+        // stays set so that the web UI keeps its stop button. Each refused
+        // command gets a fresh set of attempts.
+        s_control_retries = 0;
+        retry_request_control("result", result);
     }
 }
 
@@ -336,6 +341,7 @@ static int ftms_on_chr_discovered(uint16_t conn_handle, const struct ble_gatt_er
             s_treadmill_data_val_handle = chr->val_handle;
         } else if (ble_uuid_cmp(&chr->uuid.u, &FTMS_CONTROL_POINT_UUID.u) == 0) {
             s_control_point_val_handle = chr->val_handle;
+            s_control_point_props = chr->properties;
             ESP_LOGI(TAG, "Found FTMS Control Point, handle=%d", s_control_point_val_handle);
         }
         return 0;

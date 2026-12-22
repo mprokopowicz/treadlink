@@ -1,5 +1,7 @@
 #include "web_server.h"
 #include "web_util.h"
+#include "ota_update.h"
+#include "esp_app_desc.h"
 #include "config_store.h"
 #include "data_bridge.h"
 #include "ble_ftms_client.h"
@@ -33,6 +35,9 @@ _Static_assert(CJSON_NESTING_LIMIT <= 8, "set CONFIG_CJSON_NESTING_LIMIT=8 (dele
 
 // How long a control request waits for the treadmill's answer
 #define CONTROL_WAIT_MS 1000
+// Wrong PINs in a row before all PINs are refused for a while
+#define PIN_MAX_FAILURES 5
+#define PIN_LOCKOUT_MS 60000
 // Our requests are flat objects
 #define JSON_MAX_DEPTH 4
 
@@ -54,6 +59,8 @@ static web_simulate_cb_t s_simulate_cb;
 static bool s_speed_is_mph;     // display unit of the web UI
 static char s_web_pin[17];      // empty = no PIN
 static uint32_t s_boot_id;      // lets the page notice a restart
+static uint8_t s_pin_failures;
+static TickType_t s_pin_locked_at;
 
 // Shared state protected by mutex
 static SemaphoreHandle_t s_mutex;
@@ -137,7 +144,7 @@ static bool pin_matches(const char *pin)
 
 // Checks for every state-changing request. The Content-Type requirement forces
 // a CORS preflight, which we never answer, on cross-site requests.
-static bool check_post(httpd_req_t *req)
+static bool check_write(httpd_req_t *req, bool (*type_ok)(const char *))
 {
     char host[72];
     if (!check_host(req, host, sizeof(host))) return false;
@@ -152,24 +159,39 @@ static bool check_post(httpd_req_t *req)
     }
 
     char type[64];
-    if (!get_header(req, "Content-Type", type, sizeof(type)) || !web_util_is_json_type(type)) {
-        send_json(req, "415 Unsupported Media Type", "{\"error\":\"json_required\"}");
+    if (!get_header(req, "Content-Type", type, sizeof(type)) || !type_ok(type)) {
+        send_json(req, "415 Unsupported Media Type", "{\"error\":\"wrong_content_type\"}");
         return false;
     }
 
     if (s_web_pin[0] != '\0') {
         char pin[32];
         bool given = httpd_req_get_hdr_value_len(req, "X-TreadLink-PIN") > 0;
+        if (given && s_pin_failures >= PIN_MAX_FAILURES) {
+            if (xTaskGetTickCount() - s_pin_locked_at < pdMS_TO_TICKS(PIN_LOCKOUT_MS)) {
+                send_json(req, "429 Too Many Requests",
+                          "{\"error\":\"locked\",\"msg\":\"Too many wrong PINs, wait a minute\"}");
+                return false;
+            }
+            s_pin_failures = 0;
+        }
         if (!given || !get_header(req, "X-TreadLink-PIN", pin, sizeof(pin)) || !pin_matches(pin)) {
             if (given) {
                 web_log('W', "Wrong web PIN");
+                if (++s_pin_failures >= PIN_MAX_FAILURES) s_pin_locked_at = xTaskGetTickCount();
                 vTaskDelay(pdMS_TO_TICKS(250)); // slow down guessing
             }
             send_json(req, "401 Unauthorized", "{\"error\":\"bad_pin\",\"msg\":\"PIN required\"}");
             return false;
         }
+        s_pin_failures = 0;
     }
     return true;
+}
+
+static bool check_post(httpd_req_t *req)
+{
+    return check_write(req, web_util_is_json_type);
 }
 
 // Read and parse the whole body. Sends the error response and returns NULL on failure.
@@ -481,14 +503,22 @@ static esp_err_t handler_config_get(httpd_req_t *req)
     web_util_json_escape(addr_esc, sizeof(addr_esc), config.treadmill_addr);
     web_util_json_escape(ssid_esc, sizeof(ssid_esc), config.wifi_ssid);
 
+    const esp_app_desc_t *app = esp_app_get_description();
+    char version_esc[sizeof(app->version) * 6];
+    web_util_json_escape(version_esc, sizeof(version_esc), app->version);
+    // Differs for every build, unlike the version of a modified checkout
+    char build_id[9];
+    esp_app_get_elf_sha256(build_id, sizeof(build_id));
+
     // Passwords and the PIN are never sent back
-    static char buf[896];
+    static char buf[1024];
     int len = snprintf(buf, sizeof(buf),
         "{\"treadmill_addr\":\"%s\",\"treadmill_name\":\"%s\","
         "\"auto_connect\":%s,\"cadence_factor\":%.2f,"
         "\"cadence_offset\":%.1f,\"speed_is_mph\":%s,"
         "\"treadmill_sends_mph\":%s,\"cadence_per_foot\":%s,"
-        "\"wifi_mode\":%u,\"wifi_ssid\":\"%s\",\"pin_set\":%s}",
+        "\"wifi_mode\":%u,\"wifi_ssid\":\"%s\",\"pin_set\":%s,"
+        "\"firmware\":\"%s, build %s\"}",
         addr_esc, name_esc,
         config.auto_connect ? "true" : "false",
         (double)config.cadence_factor,
@@ -497,7 +527,8 @@ static esp_err_t handler_config_get(httpd_req_t *req)
         config.treadmill_sends_mph ? "true" : "false",
         config.cadence_per_foot ? "true" : "false",
         (unsigned)config.wifi_mode, ssid_esc,
-        config.web_pin[0] ? "true" : "false");
+        config.web_pin[0] ? "true" : "false",
+        version_esc, build_id);
 
     if (len < 0 || len >= (int)sizeof(buf)) {
         return send_json(req, "500 Internal Server Error", "{\"error\":\"too_large\"}");
@@ -614,6 +645,7 @@ static esp_err_t handler_config_post(httpd_req_t *req)
         httpd_resp_set_hdr(req, "Connection", "close");
         send_json(req, NULL, "{\"status\":\"saved\",\"restart\":true}");
         vTaskDelay(pdMS_TO_TICKS(1500));
+        ota_update_confirm(); // a restart we ask for must not undo an update
         esp_restart();
     }
     web_log('I', "Config saved");
@@ -773,6 +805,34 @@ static esp_err_t handler_simulate(httpd_req_t *req)
     return send_json(req, NULL, buf);
 }
 
+// --- Firmware update ---
+
+static esp_err_t handler_update(httpd_req_t *req)
+{
+    // Whoever can upload firmware owns the device, so a PIN is mandatory
+    if (s_web_pin[0] == '\0') {
+        return send_json(req, "403 Forbidden",
+                         "{\"error\":\"no_pin\",\"msg\":\"Set a web PIN to enable updates\"}");
+    }
+    if (!check_write(req, web_util_is_binary_type)) return ESP_OK;
+
+    web_log('I', "Firmware update started");
+    const char *error = ota_update_receive(req);
+    if (error) {
+        web_log('E', "Firmware update failed: %s", error);
+        char body[128];
+        snprintf(body, sizeof(body), "{\"error\":\"update_failed\",\"msg\":\"%s\"}", error);
+        return send_json(req, "400 Bad Request", body);
+    }
+
+    web_log('I', "Firmware updated, restarting...");
+    httpd_resp_set_hdr(req, "Connection", "close");
+    send_json(req, NULL, "{\"status\":\"updated\"}");
+    vTaskDelay(pdMS_TO_TICKS(1500));
+    esp_restart();
+    return ESP_OK;
+}
+
 // --- URI registration ---
 
 static const httpd_uri_t uri_index = {
@@ -808,6 +868,9 @@ static const httpd_uri_t uri_control = {
 static const httpd_uri_t uri_simulate = {
     .uri = "/api/simulate", .method = HTTP_POST, .handler = handler_simulate
 };
+static const httpd_uri_t uri_update = {
+    .uri = "/api/update", .method = HTTP_POST, .handler = handler_update
+};
 static const httpd_uri_t uri_control_status = {
     .uri = "/api/control/status", .method = HTTP_GET, .handler = handler_control_status
 };
@@ -840,7 +903,7 @@ esp_err_t web_server_start(void)
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.max_uri_handlers = 16;
     config.uri_match_fn = httpd_uri_match_wildcard;
-    config.stack_size = 6144;
+    config.stack_size = 8192;
     // Phones that sleep or walk away leave sockets open: reclaim them
     config.lru_purge_enable = true;
     config.keep_alive_enable = true;
@@ -864,6 +927,7 @@ esp_err_t web_server_start(void)
     httpd_register_uri_handler(server, &uri_control);
     httpd_register_uri_handler(server, &uri_control_status);
     httpd_register_uri_handler(server, &uri_simulate);
+    httpd_register_uri_handler(server, &uri_update);
 
     ESP_LOGI(TAG, "Web server started");
     web_log('I', "TreadLink started");
@@ -876,7 +940,7 @@ void web_server_update_data(const ftms_treadmill_data_t *ftms, const rsc_data_t 
     xSemaphoreTake(s_mutex, portMAX_DELAY);
     s_live_data.speed_kmh = data_bridge_get_display_speed_kmh();
     s_live_data.cadence_spm = rsc->cadence_spm;
-    s_live_data.distance_m = rsc->total_distance_dm / 10;
+    s_live_data.distance_m = rsc->session_distance_dm / 10;
     s_live_data.incline_pct = ftms->has_incline ? ftms->incline_01pct / 10.0f : 0.0f;
     s_live_data.treadmill_connected = treadmill_connected;
     s_live_data.garmin_connected = garmin_connected;

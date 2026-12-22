@@ -157,57 +157,69 @@ static void test_stop(void)
     CHECK_NEAR(speed_sample(360).total_distance_dm, 1000, 1);
 }
 
-static void test_odometer(void)
+// A counter in 10 m steps (seen on real hardware) must not set the distance
+static void test_counter_unit_ignored(void)
 {
     reset();
-    CHECK(odometer_sample(1000, 100).total_distance_dm == 1000);
-    advance_ms(1000);
-    CHECK(odometer_sample(1000, 103).total_distance_dm == 1030);
+    rsc_data_t rsc = odometer_sample(600, 22);
+    for (int i = 1; i <= 120; i++) {
+        advance_ms(1000);
+        rsc = odometer_sample(600, 22 + i / 6);
+    }
+    CHECK_NEAR(rsc.total_distance_dm, 2000, 2);
+    CHECK_NEAR(rsc.session_distance_dm, 2000, 2);
 }
 
-// A new session on the treadmill while the bridge stays on
-static void test_odometer_reset(void)
+// Run at 1 m/s, one sample a second, with a fixed counter reading
+static rsc_data_t walk(int seconds, uint32_t counter)
+{
+    rsc_data_t rsc = {0};
+    for (int i = 0; i < seconds; i++) {
+        advance_ms(1000);
+        rsc = odometer_sample(360, counter);
+    }
+    return rsc;
+}
+
+static void test_new_session(void)
 {
     reset();
-    CHECK(odometer_sample(1000, 5000).total_distance_dm == 50000);
-    for (int i = 0; i < 4; i++) {
-        advance_ms(1000);
-        CHECK(odometer_sample(1000, 0).total_distance_dm == 50000);
-    }
-    advance_ms(1000);
-    CHECK(odometer_sample(1000, 3).total_distance_dm == 50030);
-    advance_ms(1000);
-    CHECK(odometer_sample(1000, 6).total_distance_dm == 50060);
+    odometer_sample(360, 5);
+    CHECK_NEAR(walk(100, 50).session_distance_dm, 1000, 2);
+
+    // Counter restarts through 0: the web distance starts over, the watch's
+    // total carries on
+    rsc_data_t rsc = walk(10, 0);
+    CHECK_NEAR(rsc.session_distance_dm, 1100, 2);
+    rsc = walk(5, 1);
+    // Counted from the first 0 reading
+    CHECK_NEAR(rsc.session_distance_dm, 140, 2);
+    CHECK_NEAR(rsc.total_distance_dm, 1150, 2);
+    CHECK_NEAR(data_bridge_stop().session_distance_dm, 140, 2);
 
     // Restart without a 0 reading in between
-    reset();
-    odometer_sample(1000, 5000);
-    CHECK(odometer_sample(1000, 3).total_distance_dm == 50000);
-    CHECK(odometer_sample(1000, 13).total_distance_dm == 50100);
+    walk(10, 40);
+    rsc = walk(1, 2);
+    CHECK_NEAR(rsc.session_distance_dm, 0, 11);
 }
 
-static void test_odometer_stray_zero(void)
+static void test_counter_stray_zero(void)
 {
     reset();
-    odometer_sample(1000, 1000);
-    CHECK(odometer_sample(0, 0).total_distance_dm == 10000);
-    CHECK(odometer_sample(1000, 1001).total_distance_dm == 10010);
-}
+    odometer_sample(360, 100);
+    walk(10, 100);
+    walk(3, 0);
+    CHECK_NEAR(walk(1, 101).session_distance_dm, 140, 2);
 
-// Some treadmills send the field but never count
-static void test_odometer_stuck_at_zero(void)
-{
+    // A short walk, then a new one whose counter comes back with the same value
     reset();
-    rsc_data_t rsc = odometer_sample(360, 0);
-    for (int i = 0; i < 100; i++) {
-        advance_ms(1000);
-        rsc = odometer_sample(360, 0);
-    }
-    CHECK_NEAR(rsc.total_distance_dm, 1000, 1);
+    walk(15, 1);
+    walk(10, 0);
+    CHECK_NEAR(walk(20, 1).session_distance_dm, 290, 11);
 
-    // A first reading behind the integrated distance does not step back
-    CHECK_NEAR(odometer_sample(360, 90).total_distance_dm, 1000, 1);
-    CHECK_NEAR(odometer_sample(360, 95).total_distance_dm, 1050, 1);
+    // A counter that never leaves 0 changes nothing
+    reset();
+    CHECK_NEAR(walk(101, 0).session_distance_dm, 1000, 2);
 }
 
 // Speed and distance of treadmills that report mph
@@ -220,7 +232,7 @@ static void test_mph_quirk(void)
 
     rsc_data_t rsc = speed_sample(600); // 6.0 mph = 9.656 km/h
     CHECK_NEAR(data_bridge_get_display_speed_kmh(), 9.656, 0.001);
-    CHECK(rsc.speed_256ths_mps == 686);
+    CHECK(rsc.speed_256ths_mps == 687);
     CHECK(rsc.is_running);
     CHECK_NEAR(run_for(600, 600, 1000), 16093, 3);
 
@@ -243,7 +255,7 @@ static void test_simulate(void)
     ftms_treadmill_data_t ftms = { .speed_001kmh = 600 };
     rsc_data_t rsc = data_bridge_convert(&ftms, false);
     CHECK_NEAR(data_bridge_get_display_speed_kmh(), 6.0, 0.001);
-    CHECK(rsc.speed_256ths_mps == 426);
+    CHECK(rsc.speed_256ths_mps == 427);
     CHECK(!rsc.is_running);
 
     for (int i = 0; i < 600; i++) {
@@ -251,25 +263,6 @@ static void test_simulate(void)
         rsc = data_bridge_convert(&ftms, false);
     }
     CHECK_NEAR(rsc.total_distance_dm, 10000, 2);
-}
-
-// Treadmill, then simulation, then the treadmill again
-static void test_simulate_between_treadmill_samples(void)
-{
-    reset();
-    odometer_sample(360, 100);
-    data_bridge_stop();
-
-    ftms_treadmill_data_t ftms = { .speed_001kmh = 360 };
-    data_bridge_convert(&ftms, false);
-    for (int i = 0; i < 100; i++) {
-        advance_ms(1000);
-        data_bridge_convert(&ftms, false);
-    }
-    data_bridge_stop();
-
-    CHECK_NEAR(odometer_sample(360, 100).total_distance_dm, 2000, 2);
-    CHECK_NEAR(odometer_sample(360, 110).total_distance_dm, 2100, 2);
 }
 
 // Saving settings mid-run keeps the distance
@@ -308,6 +301,7 @@ static void test_distance_never_decreases(void)
         else if (pick < 20) rsc = speed_sample(speed);
         else rsc = odometer_sample(speed, odometer);
 
+        CHECK(rsc.session_distance_dm <= rsc.total_distance_dm);
         CHECK(rsc.total_distance_dm >= previous);
         if (rsc.total_distance_dm < previous) return;
         previous = rsc.total_distance_dm;
@@ -321,13 +315,11 @@ int main(void)
     test_distance_rounding();
     test_gaps();
     test_stop();
-    test_odometer();
-    test_odometer_reset();
-    test_odometer_stray_zero();
-    test_odometer_stuck_at_zero();
+    test_counter_unit_ignored();
+    test_new_session();
+    test_counter_stray_zero();
     test_mph_quirk();
     test_simulate();
-    test_simulate_between_treadmill_samples();
     test_update_config();
     test_distance_never_decreases();
 

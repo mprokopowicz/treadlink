@@ -57,7 +57,7 @@ input:focus,select:focus{border-color:var(--accent)}
 .collapse-btn svg{width:16px;height:16px;fill:var(--text-sec);transition:transform 0.2s}
 .collapse-btn.open svg{transform:rotate(180deg)}
 .collapse-content{max-height:0;overflow:hidden;transition:max-height 0.3s}
-.collapse-content.open{max-height:1600px}
+.collapse-content.open{max-height:2000px}
 .ctrl-group{margin-bottom:14px}
 .ctrl-label{font-size:0.72em;color:var(--text-sec);font-weight:500;margin-bottom:6px}
 .ctrl-label span{color:var(--text-sec)}
@@ -287,6 +287,12 @@ input:focus,select:focus{border-color:var(--accent)}
       <label class="check-row"><input type="checkbox" id="cfg-auto"><span>Auto-connect on boot</span></label>
 
       <button class="btn btn-accent" onclick="saveConfig()" style="margin-top:14px">Save Settings</button>
+
+      <div class="section-label">Firmware update</div>
+      <div class="form-hint" id="fw-version" style="margin-bottom:8px"></div>
+      <input type="file" id="fw-file" accept=".bin" style="margin-bottom:8px">
+      <button class="btn btn-accent" id="fw-btn" onclick="updateFirmware()">Update firmware</button>
+      <div class="form-hint" id="fw-status"></div>
     </div>
   </div>
 </div>
@@ -626,6 +632,7 @@ async function loadConfig() {
     $('cfg-pin-clear').checked = false;
     $('cfg-pin-clear-row').style.display = pinSet ? '' : 'none';
     $('cfg-auto').checked = c.auto_connect;
+    $('fw-version').textContent = 'Installed: ' + c.firmware;
     toggleStaFields();
   } catch(e) {}
 }
@@ -666,6 +673,45 @@ async function saveConfig() {
     showToast(d.restart ? 'Settings saved, restarting...' : 'Settings saved', true);
     if (!d.restart) loadConfig();
   } catch(e) { showToast('Save failed', false); }
+}
+
+// XMLHttpRequest rather than fetch, for the upload progress
+function sendFirmware(file, sentPin) {
+  return new Promise(resolve => {
+    const x = new XMLHttpRequest();
+    x.open('POST', '/api/update');
+    x.setRequestHeader('Content-Type', 'application/octet-stream');
+    if (sentPin) x.setRequestHeader('X-TreadLink-PIN', sentPin);
+    x.upload.onprogress = e => {
+      if (e.lengthComputable) $('fw-status').textContent = 'Uploading ' + Math.round(100 * e.loaded / e.total) + '%';
+    };
+    x.onload = () => {
+      let msg = '';
+      try { msg = JSON.parse(x.responseText).msg || ''; } catch(e) {}
+      resolve({status: x.status, msg: msg});
+    };
+    x.onerror = () => resolve({status: 0, msg: 'Connection lost'});
+    x.send(file);
+  });
+}
+
+async function updateFirmware() {
+  const file = $('fw-file').files[0];
+  if (!file) { showToast('Choose firmware.bin first', false); return; }
+  if (!pinSet) { showToast('Set a web PIN to enable updates', false); return; }
+  if (!window.confirm('Install ' + file.name + '? TreadLink will restart.')) return;
+  $('fw-btn').disabled = true;
+  let r = await sendFirmware(file, pin);
+  if (r.status === 401) {
+    const p = window.prompt('Enter the TreadLink PIN:');
+    if (p) {
+      setPin(p.trim());
+      r = await sendFirmware(file, pin);
+    }
+  }
+  $('fw-btn').disabled = false;
+  $('fw-status').textContent = r.status === 200 ? 'Installed, restarting. Reload this page in 30 seconds.'
+    : (r.msg || 'Update failed');
 }
 
 function showToast(msg, ok) {

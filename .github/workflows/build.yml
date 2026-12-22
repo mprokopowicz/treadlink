@@ -59,7 +59,7 @@ jobs:
       - name: Collect binaries
         run: |
           mkdir -p dist
-          for part in bootloader partitions firmware; do
+          for part in bootloader partitions ota_data_initial firmware; do
             cp ".pio/build/${{ matrix.env }}/${part}.bin" "dist/treadlink-${{ matrix.chip }}-${part}.bin"
           done
 

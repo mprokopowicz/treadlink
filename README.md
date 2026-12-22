@@ -26,7 +26,7 @@ Treadmill ──BLE FTMS──> TreadLink ──BLE RSC──> Garmin Watch
 
 - Connects to any BLE FTMS treadmill as a client
 - Advertises as a footpod sensor that Garmin watches discover natively
-- Converts speed, cadence, distance, and incline data in real time
+- Converts speed, cadence, distance, and incline data in real time (distance is calculated from speed, as some treadmills' own counters are in the wrong unit)
 - Provides a web UI for setup, monitoring, and treadmill control
 
 ## Features
@@ -99,6 +99,16 @@ bash host_test/run.sh
 6. Start a treadmill run on Garmin — speed and cadence data will flow automatically
 
 To use your home WiFi instead of AP mode, enter its name and password in the web UI settings. TreadLink then appears on your network with the hostname `treadlink`. If it cannot join within 30 seconds, for example because the password is wrong or the router is out of range, it also starts the **TreadLink** AP so that you can reach `192.168.4.1` and fix the settings. It keeps retrying your network in the background.
+
+## Updating over Wi-Fi
+
+After one install over USB, new builds can be uploaded from the web UI:
+
+1. Set a web PIN under Settings. Updates are refused without one.
+2. Build with `pio run -e esp32c3` (or `-e seeed_xiao_esp32s3`).
+3. Under Settings > Firmware update, choose `.pio/build/<env>/firmware.bin`.
+
+Keep it powered for a minute afterwards. A build that restarts within its first 30 seconds is replaced by the previous one. The page is plain HTTP, so anyone on your network who learns the PIN can install firmware: use a long one. Keep a PIN set even if you never update this way, as anyone who can reach a board without one can set their own and then upload. Change the default hotspot password for the same reason.
 
 ## Settings
 

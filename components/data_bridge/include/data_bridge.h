@@ -8,7 +8,7 @@
 typedef struct {
     uint16_t speed_001kmh;       // Speed in 0.01 km/h (0.01 mph from some treadmills)
     int16_t  incline_01pct;      // Incline in 0.1% (signed)
-    uint32_t total_distance_m;   // Total distance in meters
+    uint32_t total_distance_m;   // Treadmill's distance counter, nominally meters
     bool     has_incline;
     bool     has_distance;
 } ftms_treadmill_data_t;
@@ -18,7 +18,8 @@ typedef struct {
     uint16_t speed_256ths_mps;   // Speed in m/s * 256
     uint8_t  cadence_spm;        // Cadence in steps/min (both feet)
     uint16_t stride_length_cm;   // Stride length in cm
-    uint32_t total_distance_dm;  // Total distance in decimeters
+    uint32_t total_distance_dm;  // Distance since boot in decimeters, never decreases
+    uint32_t session_distance_dm; // Distance in the treadmill's current session
     bool     is_running;         // Walking vs running flag
 } rsc_data_t;
 

@@ -22,3 +22,6 @@ bool web_util_origin_matches(const char *origin, const char *host);
 
 // Content-Type is application/json, with optional parameters
 bool web_util_is_json_type(const char *content_type);
+
+// Content-Type is application/octet-stream (firmware upload)
+bool web_util_is_binary_type(const char *content_type);

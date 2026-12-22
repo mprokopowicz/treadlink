@@ -2,6 +2,10 @@
 # The generated sdkconfig.<env> files are not tracked. They are only seeded from
 # these defaults, so delete them after editing this file.
 
+# Updates over Wi-Fi: a new image that restarts before the app confirms it is
+# replaced by the previous one
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
 # BLE - NimBLE dual-role
 CONFIG_BT_ENABLED=y
 CONFIG_BT_NIMBLE_ENABLED=y
