@@ -25,3 +25,6 @@ bool web_util_is_json_type(const char *content_type);
 
 // Content-Type is application/octet-stream (firmware upload)
 bool web_util_is_binary_type(const char *content_type);
+
+// True if both are "X.Y.Z" (with an optional leading v) and candidate is newer
+bool web_util_version_newer(const char *candidate, const char *current);

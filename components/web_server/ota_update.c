@@ -1,4 +1,5 @@
 #include "ota_update.h"
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
 #include "esp_app_desc.h"
@@ -15,8 +16,11 @@
 
 _Static_assert(HEADER_SIZE < CHUNK_SIZE, "header must fit in one chunk");
 
-static int receive(httpd_req_t *req, uint8_t *buf, size_t size)
+static atomic_flag s_busy = ATOMIC_FLAG_INIT;
+
+static int receive(void *ctx, uint8_t *buf, size_t size)
 {
+    httpd_req_t *req = ctx;
     int n = HTTPD_SOCK_ERR_TIMEOUT;
     for (int i = 0; i < MAX_TIMEOUTS && n == HTTPD_SOCK_ERR_TIMEOUT; i++) {
         n = httpd_req_recv(req, (char *)buf, size);
@@ -45,11 +49,12 @@ static const char *check_header(const uint8_t *data)
     return NULL;
 }
 
-const char *ota_update_receive(httpd_req_t *req)
+static const char *write_image(ota_read_fn read, void *ctx, size_t length,
+                               ota_progress_fn progress)
 {
     const esp_partition_t *slot = esp_ota_get_next_update_partition(NULL);
     if (!slot) return "No update slot: flash once over USB first";
-    if (req->content_len < HEADER_SIZE || req->content_len > slot->size) return "Wrong file size";
+    if (length < HEADER_SIZE || length > slot->size) return "Wrong file size";
 
     uint8_t *buf = malloc(CHUNK_SIZE);
     if (!buf) return "Out of memory";
@@ -59,18 +64,19 @@ const char *ota_update_receive(httpd_req_t *req)
     bool started = false;
     size_t received = 0, buffered = 0;
 
-    while (received < req->content_len && !error) {
-        size_t want = req->content_len - received;
+    while (received < length && !error) {
+        size_t want = length - received;
         if (want > CHUNK_SIZE - buffered) want = CHUNK_SIZE - buffered;
-        int n = receive(req, buf + buffered, want);
+        int n = read(ctx, buf + buffered, want);
         if (n <= 0) {
-            error = "Upload interrupted";
+            error = "Transfer interrupted";
             break;
         }
         received += n;
         buffered += n;
 
-        // Nothing is erased until the header has been checked
+        // Nothing is erased until the header has been checked. A short final
+        // read cannot happen: length is at least HEADER_SIZE.
         if (!started) {
             if (buffered < HEADER_SIZE) continue;
             error = check_header(buf);
@@ -84,6 +90,7 @@ const char *ota_update_receive(httpd_req_t *req)
         }
         if (esp_ota_write(ota, buf, buffered) != ESP_OK) error = "Flash write failed";
         buffered = 0;
+        if (progress) progress(received, length);
     }
     free(buf);
 
@@ -95,6 +102,22 @@ const char *ota_update_receive(httpd_req_t *req)
     if (esp_ota_end(ota) != ESP_OK) return "Firmware image is damaged";
     if (esp_ota_set_boot_partition(slot) != ESP_OK) return "Could not switch to the new firmware";
     return NULL;
+}
+
+const char *ota_update_write(ota_read_fn read, void *ctx, size_t length,
+                             ota_progress_fn progress)
+{
+    if (atomic_flag_test_and_set(&s_busy)) return "Another update is in progress";
+    const char *error = write_image(read, ctx, length, progress);
+    // After a success the flag stays set: a restart follows, and nothing may
+    // write over the new image before it
+    if (error) atomic_flag_clear(&s_busy);
+    return error;
+}
+
+const char *ota_update_receive(httpd_req_t *req)
+{
+    return ota_update_write(receive, req, req->content_len, NULL);
 }
 
 bool ota_update_confirm(void)

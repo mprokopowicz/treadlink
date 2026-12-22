@@ -12,7 +12,7 @@ Compared with the original, this fork adds the ESP32-C3, moves to ESP-IDF 6.1.1 
 
 ## Install
 
-[Build from source](#building). This fork has no published release, so there is no browser installer or binary download.
+The first install is over USB: [build from source](#building). There is no browser installer. Later versions can be [installed over Wi-Fi](#updating-over-wi-fi).
 
 ## What it does
 
@@ -102,11 +102,14 @@ To use your home WiFi instead of AP mode, enter its name and password in the web
 
 ## Updating over Wi-Fi
 
-After one install over USB, new builds can be uploaded from the web UI:
+After one install over USB, set a web PIN under Settings: updates are refused without one.
 
-1. Set a web PIN under Settings. Updates are refused without one.
-2. Build with `pio run -e esp32c3` (or `-e seeed_xiao_esp32s3`).
-3. Under Settings > Firmware update, choose `.pio/build/<env>/firmware.bin`.
+**From a release:** under Settings > Firmware update, press Check for updates, then Update. The device downloads the latest release of this fork from GitHub, so it must have joined a Wi-Fi network with internet access: in hotspot mode only file upload works. To publish one, set the new number in `version.txt` and push a tag `v<number>`; the release workflow attaches the firmware.
+
+**Your own build:**
+
+1. Build with `pio run -e esp32c3` (or `-e seeed_xiao_esp32s3`).
+2. Under Settings > Firmware update, choose `.pio/build/<env>/firmware.bin`.
 
 Keep it powered for a minute afterwards. A build that restarts within its first 30 seconds is replaced by the previous one. The page is plain HTTP, so anyone on your network who learns the PIN can install firmware: use a long one. Keep a PIN set even if you never update this way, as anyone who can reach a board without one can set their own and then upload. Change the default hotspot password for the same reason.
 

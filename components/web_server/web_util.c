@@ -111,3 +111,29 @@ bool web_util_is_binary_type(const char *content_type)
 {
     return is_type(content_type, "application/octet-stream");
 }
+
+static bool parse_version(const char *s, unsigned long v[3])
+{
+    if (*s == 'v') s++;
+    for (int part = 0; part < 3; part++) {
+        int digits = 0;
+        v[part] = 0;
+        while (isdigit((unsigned char)*s) && digits < 6) {
+            v[part] = v[part] * 10 + (unsigned long)(*s++ - '0');
+            digits++;
+        }
+        if (digits == 0) return false;
+        if (part < 2 && *s++ != '.') return false;
+    }
+    return *s == '\0';
+}
+
+bool web_util_version_newer(const char *candidate, const char *current)
+{
+    unsigned long a[3], b[3];
+    if (!parse_version(candidate, a) || !parse_version(current, b)) return false;
+    for (int part = 0; part < 3; part++) {
+        if (a[part] != b[part]) return a[part] > b[part];
+    }
+    return false;
+}

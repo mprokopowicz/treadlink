@@ -24,6 +24,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check that the tag matches version.txt
+        run: test "v$(cat version.txt)" = "$GITHUB_REF_NAME" || { echo "version.txt does not say $GITHUB_REF_NAME"; exit 1; }
+
       - name: Download firmware
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -38,7 +41,14 @@ jobs:
             test -f "release/$part" || { echo "Missing $part"; exit 1; }
           done
 
-      - name: Create GitHub Release
+      # A release made by hand on GitHub already exists here: its creation is
+      # what pushed the tag
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+        run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" release/* --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes
+          fi

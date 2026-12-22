@@ -303,6 +303,10 @@ input:focus,select:focus{border-color:var(--accent)}
 
       <div class="section-label">Firmware update</div>
       <div class="form-hint" id="fw-version" style="margin-bottom:8px"></div>
+      <button class="btn btn-accent" id="rel-check" onclick="releaseAction('check')">Check for updates</button>
+      <button class="btn btn-accent" id="rel-install" onclick="releaseAction('install')" style="display:none;margin-top:8px"></button>
+      <div class="form-hint" id="rel-status" style="margin-bottom:12px"></div>
+      <div class="form-label">Or upload a firmware.bin</div>
       <input type="file" id="fw-file" accept=".bin" style="margin-bottom:8px">
       <button class="btn btn-accent" id="fw-btn" onclick="updateFirmware()">Update firmware</button>
       <div class="form-hint" id="fw-status"></div>
@@ -687,6 +691,80 @@ async function saveConfig() {
     showToast(d.restart ? 'Settings saved, restarting...' : 'Settings saved', true);
     if (!d.restart) loadConfig();
   } catch(e) { showToast('Save failed', false); }
+}
+
+// Updates from GitHub releases. The device does the download; the page follows it.
+let relTimer = null;
+let relTarget = '';
+
+function showRelease(r) {
+  const busy = r.state === 'checking' || r.state === 'downloading' || r.state === 'installed';
+  const newer = r.state === 'available' || (r.state === 'failed' && relTarget);
+  $('rel-check').disabled = busy;
+  $('rel-install').disabled = busy;
+  $('rel-install').style.display = newer ? '' : 'none';
+  if (r.state === 'available') relTarget = r.latest;
+  if (newer) $('rel-install').textContent = 'Update to ' + relTarget;
+  $('rel-status').textContent = {
+    checking: 'Checking GitHub...',
+    up_to_date: 'Up to date (latest release is ' + r.latest + ')',
+    available: r.latest + ' is available',
+    downloading: 'Downloading ' + r.latest + ': ' + r.progress + '%',
+    installed: 'Installed, restarting...',
+    failed: r.error
+  }[r.state] || '';
+}
+
+function releaseBusy(r) {
+  return r.state === 'checking' || r.state === 'downloading' || r.state === 'installed';
+}
+
+// Poll while something is running, and through the restart until it answers
+function followRelease() {
+  clearTimeout(relTimer);
+  relTimer = setTimeout(async () => {
+    try {
+      const r = await (await fetch('/api/release')).json();
+      if (relTarget && 'v' + r.current === relTarget) { location.reload(); return; }
+      // Only a restart forgets what was running
+      if (r.state === 'idle') {
+        showRelease(r);
+        $('rel-status').textContent = 'TreadLink restarted, still on ' + r.current;
+        return;
+      }
+      showRelease(r);
+      if (releaseBusy(r)) followRelease();
+    } catch(e) { followRelease(); }
+  }, 1000);
+}
+
+// Pick up what the device is already doing, e.g. after a reload of the page
+async function syncRelease() {
+  try {
+    const r = await (await fetch('/api/release')).json();
+    if (r.latest && r.latest !== 'v' + r.current && r.state !== 'up_to_date') relTarget = r.latest;
+    showRelease(r);
+    if (releaseBusy(r)) followRelease();
+  } catch(e) {}
+}
+
+async function releaseAction(action) {
+  if (action === 'install') {
+    if (!pinSet) { showToast('Set a web PIN to enable updates', false); return; }
+    if (!window.confirm('Install ' + relTarget + '? TreadLink will restart.')) return;
+  } else {
+    relTarget = '';
+  }
+  try {
+    const r = await apiPost('/api/release', {action: action});
+    if (!r.ok) {
+      const d = await r.json();
+      showToast(d.msg || postError(r, 'Request failed'), false);
+      if (r.status === 409) syncRelease();
+      return;
+    }
+    followRelease();
+  } catch(e) { showToast('Request failed', false); }
 }
 
 // XMLHttpRequest rather than fetch, for the upload progress
@@ -1148,6 +1226,7 @@ simUpdateBanner();
 
 $('cfg-wifi-mode').addEventListener('change', toggleStaFields);
 loadConfig();
+syncRelease();
 
 let pollTimer = setInterval(poll, 1000);
 let logTimer = setInterval(pollLog, 2000);

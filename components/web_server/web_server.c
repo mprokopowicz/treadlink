@@ -1,6 +1,7 @@
 #include "web_server.h"
 #include "web_util.h"
 #include "ota_update.h"
+#include "release_update.h"
 #include "wifi_manager.h"
 #include "esp_app_desc.h"
 #include "config_store.h"
@@ -879,6 +880,65 @@ static esp_err_t handler_update(httpd_req_t *req)
     return ESP_OK;
 }
 
+// --- Updates from GitHub releases ---
+
+static const char *release_state_str(release_state_t state)
+{
+    switch (state) {
+    case RELEASE_CHECKING:    return "checking";
+    case RELEASE_UP_TO_DATE:  return "up_to_date";
+    case RELEASE_AVAILABLE:   return "available";
+    case RELEASE_DOWNLOADING: return "downloading";
+    case RELEASE_INSTALLED:   return "installed";
+    case RELEASE_FAILED:      return "failed";
+    default:                  return "idle";
+    }
+}
+
+static esp_err_t handler_release_get(httpd_req_t *req)
+{
+    if (!check_get(req)) return ESP_OK;
+
+    release_status_t status;
+    release_update_get_status(&status);
+    const esp_app_desc_t *app = esp_app_get_description();
+    char version_esc[sizeof(app->version) * 6];
+    web_util_json_escape(version_esc, sizeof(version_esc), app->version);
+
+    // latest is a validated version number and error one of our own strings
+    char buf[512];
+    snprintf(buf, sizeof(buf),
+        "{\"state\":\"%s\",\"current\":\"%s\",\"latest\":\"%s\",\"progress\":%d,\"error\":\"%s\"}",
+        release_state_str(status.state), version_esc, status.latest, status.progress, status.error);
+    return send_json(req, NULL, buf);
+}
+
+static esp_err_t handler_release_post(httpd_req_t *req)
+{
+    if (!check_post(req)) return ESP_OK;
+
+    cJSON *json = read_json_body(req);
+    if (!json) return ESP_OK;
+    const cJSON *action = cJSON_GetObjectItem(json, "action");
+    bool check = cJSON_IsString(action) && strcmp(action->valuestring, "check") == 0;
+    bool install = cJSON_IsString(action) && strcmp(action->valuestring, "install") == 0;
+    cJSON_Delete(json);
+
+    if (!check && !install) {
+        return send_json(req, "400 Bad Request", "{\"error\":\"bad_command\"}");
+    }
+    // Same rule as an upload
+    if (install && s_web_pin[0] == '\0') {
+        return send_json(req, "403 Forbidden",
+                         "{\"error\":\"no_pin\",\"msg\":\"Set a web PIN to enable updates\"}");
+    }
+    if (!(check ? release_update_check() : release_update_install())) {
+        return send_json(req, "409 Conflict",
+                         "{\"error\":\"busy\",\"msg\":\"Check for updates again in a moment\"}");
+    }
+    return send_json(req, NULL, "{\"status\":\"started\"}");
+}
+
 // --- URI registration ---
 
 static const httpd_uri_t uri_index = {
@@ -917,6 +977,12 @@ static const httpd_uri_t uri_simulate = {
 static const httpd_uri_t uri_wifi = {
     .uri = "/api/wifi", .method = HTTP_GET, .handler = handler_wifi
 };
+static const httpd_uri_t uri_release_get = {
+    .uri = "/api/release", .method = HTTP_GET, .handler = handler_release_get
+};
+static const httpd_uri_t uri_release_post = {
+    .uri = "/api/release", .method = HTTP_POST, .handler = handler_release_post
+};
 static const httpd_uri_t uri_update = {
     .uri = "/api/update", .method = HTTP_POST, .handler = handler_update
 };
@@ -950,7 +1016,10 @@ esp_err_t web_server_init(void)
 esp_err_t web_server_start(void)
 {
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.max_uri_handlers = 16;
+    config.max_uri_handlers = 20;
+    // Of lwIP's 10 sockets the server takes 3 for itself. Leave some free for
+    // the connection to GitHub when browsers hold all of theirs.
+    config.max_open_sockets = 5;
     config.uri_match_fn = httpd_uri_match_wildcard;
     config.stack_size = 8192;
     // Phones that sleep or walk away leave sockets open: reclaim them
@@ -978,6 +1047,8 @@ esp_err_t web_server_start(void)
     httpd_register_uri_handler(server, &uri_simulate);
     httpd_register_uri_handler(server, &uri_update);
     httpd_register_uri_handler(server, &uri_wifi);
+    httpd_register_uri_handler(server, &uri_release_get);
+    httpd_register_uri_handler(server, &uri_release_post);
 
     ESP_LOGI(TAG, "Web server started");
     web_log('I', "TreadLink started");

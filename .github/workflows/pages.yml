@@ -4,10 +4,6 @@
 name: Pages
 
 on:
-  # Runs on the default branch once a release has been published
-  workflow_run:
-    workflows: [Release]
-    types: [completed]
   workflow_dispatch:
 
 permissions:
