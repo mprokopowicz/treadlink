@@ -42,6 +42,9 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Helvetica,sa
 .connected-addr{font-size:0.75em;color:var(--text-sec)}
 .section-label{font-size:0.8em;font-weight:500;color:var(--text-sec);margin-bottom:6px;margin-top:14px}
 .section-label:first-child{margin-top:0}
+.info-row{display:flex;justify-content:space-between;gap:12px;padding:4px 0;font-size:0.82em}
+.info-row span:first-child{color:var(--text-sec)}
+.info-row span:last-child{text-align:right;word-break:break-all;user-select:text}
 input,select{width:100%;padding:10px 12px;border:1px solid var(--card-border);border-radius:8px;background:var(--bg);color:var(--text);font-size:0.9em;outline:none;transition:border-color 0.15s}
 input:focus,select:focus{border-color:var(--accent)}
 .form-row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
@@ -240,6 +243,16 @@ input:focus,select:focus{border-color:var(--accent)}
         <button class="btn btn-danger" onclick="simStop()" style="flex:1">Stop</button>
       </div>
     </div>
+  </div>
+</div>
+
+<div class="card">
+  <button class="collapse-btn" id="wifi-toggle" onclick="toggleWifi()">
+    Wi-Fi
+    <svg viewBox="0 0 24 24"><path d="M7.41 8.59L12 13.17l4.59-4.58L18 10l-6 6-6-6z"/></svg>
+  </button>
+  <div class="collapse-content" id="wifi-body">
+    <div id="wifi-info" style="padding-top:12px"></div>
   </div>
 </div>
 
@@ -725,6 +738,75 @@ function showToast(msg, ok) {
 function toggleStaFields() {
   $('sta-fields').style.display = $('cfg-wifi-mode').value === '1' ? '' : 'none';
 }
+function signalText(rssi) {
+  const quality = rssi >= -50 ? 'excellent' : rssi >= -60 ? 'good' : rssi >= -70 ? 'fair' : 'weak';
+  return rssi + ' dBm (' + quality + ')';
+}
+
+// Network names come from the air: only ever set as text
+function showWifi(w) {
+  const box = $('wifi-info');
+  box.textContent = '';
+  const section = title => {
+    const div = document.createElement('div');
+    div.className = 'section-label';
+    div.textContent = title;
+    box.appendChild(div);
+  };
+  const row = (label, value) => {
+    if (value === '') return;
+    const div = document.createElement('div');
+    div.className = 'info-row';
+    [label, value].forEach(text => {
+      const span = document.createElement('span');
+      span.textContent = text;
+      div.appendChild(span);
+    });
+    box.appendChild(div);
+  };
+  if (w.station) {
+    section('Network');
+    row('Status', w.connected ? 'Connected' : 'Not connected');
+    if (w.ssid) {
+      row('Name', w.ssid);
+      row('Signal', signalText(w.rssi));
+      row('BSSID', w.bssid);
+      row('Channel', String(w.channel));
+      row('Security', w.security);
+      row('Standard', w.standard);
+      row('IP address', w.ip);
+      row('Netmask', w.netmask);
+      row('Gateway', w.gateway);
+      row('DNS', w.dns);
+    }
+    row('Hostname', w.hostname);
+    row('MAC address', w.mac);
+  }
+  if (w.hotspot) {
+    section('TreadLink hotspot');
+    row('IP address', w.hotspot_ip);
+    row('MAC address', w.hotspot_mac);
+    row('Channel', String(w.hotspot_channel));
+    row('Devices connected', String(w.hotspot_clients));
+  }
+}
+
+// Only fetched while the card is open
+async function pollWifi() {
+  if (!$('wifi-body').classList.contains('open') || document.hidden) return;
+  try {
+    const r = await fetch('/api/wifi');
+    if (r.ok) showWifi(await r.json());
+  } catch(e) {}
+}
+
+function toggleWifi() {
+  $('wifi-body').classList.toggle('open');
+  $('wifi-toggle').classList.toggle('open');
+  pollWifi();
+}
+setInterval(pollWifi, 3000);
+
 function toggleSettings() {
   $('settings-body').classList.toggle('open');
   $('settings-toggle').classList.toggle('open');

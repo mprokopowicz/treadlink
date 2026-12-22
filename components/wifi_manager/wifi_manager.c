@@ -303,3 +303,95 @@ esp_err_t wifi_manager_get_ip(char *buf, size_t len)
     }
     return err;
 }
+
+static const char *security_name(wifi_auth_mode_t mode)
+{
+    switch (mode) {
+    case WIFI_AUTH_OPEN:          return "Open";
+    case WIFI_AUTH_WEP:           return "WEP";
+    case WIFI_AUTH_WPA_PSK:       return "WPA";
+    case WIFI_AUTH_WPA2_PSK:      return "WPA2";
+    case WIFI_AUTH_WPA_WPA2_PSK:  return "WPA/WPA2";
+    case WIFI_AUTH_WPA3_PSK:      return "WPA3";
+    case WIFI_AUTH_WPA2_WPA3_PSK: return "WPA2/WPA3";
+    case WIFI_AUTH_OWE:           return "Enhanced Open";
+    default:                      return "Other";
+    }
+}
+
+static const char *standard_name(wifi_phy_mode_t mode)
+{
+    switch (mode) {
+    case WIFI_PHY_MODE_LR:   return "Long range";
+    case WIFI_PHY_MODE_11B:  return "802.11b";
+    case WIFI_PHY_MODE_11G:  return "802.11g";
+    case WIFI_PHY_MODE_HT20: return "802.11n, 20 MHz";
+    case WIFI_PHY_MODE_HT40: return "802.11n, 40 MHz";
+    case WIFI_PHY_MODE_HE20: return "802.11ax, 20 MHz";
+    default:                 return "";
+    }
+}
+
+static void format_ip(char *buf, size_t len, const esp_ip4_addr_t *ip)
+{
+    if (ip->addr != 0) snprintf(buf, len, IPSTR, IP2STR(ip));
+}
+
+void wifi_manager_get_info(wifi_manager_info_t *info)
+{
+    memset(info, 0, sizeof(*info));
+    info->security = "";
+    info->standard = "";
+    info->station = s_sta_mode;
+
+    wifi_mode_t mode = WIFI_MODE_NULL;
+    esp_wifi_get_mode(&mode);
+    esp_netif_ip_info_t ip;
+
+    if (s_sta_mode) {
+        const char *hostname = NULL;
+        if (esp_netif_get_hostname(s_netif_sta, &hostname) == ESP_OK && hostname) {
+            strlcpy(info->hostname, hostname, sizeof(info->hostname));
+        }
+        esp_wifi_get_mac(WIFI_IF_STA, info->mac);
+    }
+
+    // Succeeds only while associated
+    wifi_ap_record_t ap;
+    if (s_sta_mode && esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+        info->connected = s_sta_connected;
+        strlcpy(info->ssid, (const char *)ap.ssid, sizeof(info->ssid));
+        memcpy(info->bssid, ap.bssid, sizeof(info->bssid));
+        info->rssi = ap.rssi;
+        info->channel = ap.primary;
+        info->security = security_name(ap.authmode);
+
+        wifi_phy_mode_t phy;
+        if (esp_wifi_sta_get_negotiated_phymode(&phy) == ESP_OK) {
+            info->standard = standard_name(phy);
+        }
+        if (esp_netif_get_ip_info(s_netif_sta, &ip) == ESP_OK) {
+            format_ip(info->ip, sizeof(info->ip), &ip.ip);
+            format_ip(info->netmask, sizeof(info->netmask), &ip.netmask);
+            format_ip(info->gateway, sizeof(info->gateway), &ip.gw);
+        }
+        esp_netif_dns_info_t dns;
+        if (esp_netif_get_dns_info(s_netif_sta, ESP_NETIF_DNS_MAIN, &dns) == ESP_OK) {
+            format_ip(info->dns, sizeof(info->dns), &dns.ip.u_addr.ip4);
+        }
+    }
+
+    if (mode == WIFI_MODE_AP || mode == WIFI_MODE_APSTA) {
+        info->hotspot = true;
+        esp_wifi_get_mac(WIFI_IF_AP, info->hotspot_mac);
+        wifi_second_chan_t second;
+        esp_wifi_get_channel(&info->hotspot_channel, &second); // shared with the station
+        wifi_sta_list_t clients = {0};
+        if (esp_wifi_ap_get_sta_list(&clients) == ESP_OK) {
+            info->hotspot_clients = clients.num;
+        }
+        if (esp_netif_get_ip_info(s_netif_ap, &ip) == ESP_OK) {
+            format_ip(info->hotspot_ip, sizeof(info->hotspot_ip), &ip.ip);
+        }
+    }
+}

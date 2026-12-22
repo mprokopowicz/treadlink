@@ -1,6 +1,7 @@
 #include "web_server.h"
 #include "web_util.h"
 #include "ota_update.h"
+#include "wifi_manager.h"
 #include "esp_app_desc.h"
 #include "config_store.h"
 #include "data_bridge.h"
@@ -652,6 +653,51 @@ static esp_err_t handler_config_post(httpd_req_t *req)
     return send_json(req, NULL, "{\"status\":\"saved\"}");
 }
 
+static void format_mac(char *buf, size_t len, const uint8_t mac[6])
+{
+    static const uint8_t none[6];
+    buf[0] = '\0';
+    if (memcmp(mac, none, sizeof(none)) != 0) {
+        snprintf(buf, len, "%02X:%02X:%02X:%02X:%02X:%02X",
+                 mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    }
+}
+
+static esp_err_t handler_wifi(httpd_req_t *req)
+{
+    if (!check_get(req)) return ESP_OK;
+
+    wifi_manager_info_t info;
+    wifi_manager_get_info(&info);
+
+    char ssid_esc[sizeof(info.ssid) * 6];
+    char host_esc[sizeof(info.hostname) * 6];
+    web_util_json_escape(ssid_esc, sizeof(ssid_esc), info.ssid);
+    web_util_json_escape(host_esc, sizeof(host_esc), info.hostname);
+    char mac[18], bssid[18], hotspot_mac[18];
+    format_mac(mac, sizeof(mac), info.mac);
+    format_mac(bssid, sizeof(bssid), info.bssid);
+    format_mac(hotspot_mac, sizeof(hotspot_mac), info.hotspot_mac);
+
+    static char buf[1024];
+    int len = snprintf(buf, sizeof(buf),
+        "{\"station\":%s,\"connected\":%s,\"hostname\":\"%s\",\"mac\":\"%s\","
+        "\"ssid\":\"%s\",\"bssid\":\"%s\",\"rssi\":%d,\"channel\":%u,"
+        "\"security\":\"%s\",\"standard\":\"%s\",\"ip\":\"%s\",\"netmask\":\"%s\","
+        "\"gateway\":\"%s\",\"dns\":\"%s\",\"hotspot\":%s,\"hotspot_mac\":\"%s\","
+        "\"hotspot_channel\":%u,\"hotspot_clients\":%u,\"hotspot_ip\":\"%s\"}",
+        info.station ? "true" : "false", info.connected ? "true" : "false", host_esc, mac,
+        ssid_esc, bssid, info.rssi, (unsigned)info.channel,
+        info.security, info.standard, info.ip, info.netmask,
+        info.gateway, info.dns, info.hotspot ? "true" : "false", hotspot_mac,
+        (unsigned)info.hotspot_channel, (unsigned)info.hotspot_clients, info.hotspot_ip);
+
+    if (len < 0 || len >= (int)sizeof(buf)) {
+        return send_json(req, "500 Internal Server Error", "{\"error\":\"too_large\"}");
+    }
+    return send_json(req, NULL, buf);
+}
+
 // --- Treadmill Control ---
 
 // Answer a queued command with what the treadmill said about it
@@ -868,6 +914,9 @@ static const httpd_uri_t uri_control = {
 static const httpd_uri_t uri_simulate = {
     .uri = "/api/simulate", .method = HTTP_POST, .handler = handler_simulate
 };
+static const httpd_uri_t uri_wifi = {
+    .uri = "/api/wifi", .method = HTTP_GET, .handler = handler_wifi
+};
 static const httpd_uri_t uri_update = {
     .uri = "/api/update", .method = HTTP_POST, .handler = handler_update
 };
@@ -928,6 +977,7 @@ esp_err_t web_server_start(void)
     httpd_register_uri_handler(server, &uri_control_status);
     httpd_register_uri_handler(server, &uri_simulate);
     httpd_register_uri_handler(server, &uri_update);
+    httpd_register_uri_handler(server, &uri_wifi);
 
     ESP_LOGI(TAG, "Web server started");
     web_log('I', "TreadLink started");

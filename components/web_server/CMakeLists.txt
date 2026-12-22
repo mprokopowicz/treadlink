@@ -4,5 +4,5 @@ idf_component_register(
     SRCS "web_server.c" "web_util.c" "ota_update.c"
     INCLUDE_DIRS "include"
     REQUIRES esp_http_server cjson config_store ble_ftms_client data_bridge
-             app_update esp_app_format bootloader_support
+             app_update esp_app_format bootloader_support wifi_manager
 )

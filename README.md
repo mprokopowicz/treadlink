@@ -127,6 +127,7 @@ If you forget the web PIN or the hotspot password, erase the board and flash it 
 The web interface provides:
 
 - **Live data** — speed, cadence, distance, incline updated in real time
+- **Wi-Fi status** — signal, BSSID, channel, security, addresses and MAC
 - **Treadmill scan & connect** — discover and pair BLE FTMS treadmills
 - **Treadmill control** — speed/incline sliders, presets, start/stop (when supported)
 - **Configuration** — WiFi mode, hotspot password, web PIN, speed units, cadence settings
